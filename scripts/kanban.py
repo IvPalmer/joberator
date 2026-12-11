@@ -2486,13 +2486,13 @@ class Handler(BaseHTTPRequestHandler):
         Requiring the JSON content type also stops other sites from posting
         here: browsers must ask first (preflight) and are never allowed.
         """
+        try:
+            body = self._read_body()  # always read it: an unread body resets the connection
+        except ValueError:
+            body = None
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             self._json({"error": "send application/json"}, 415)
             return None
-        try:
-            body = self._read_body()
-        except ValueError:
-            body = None
         if not isinstance(body, dict):
             self._json({"error": "bad request"}, 400)
             return None
