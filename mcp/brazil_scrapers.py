@@ -6,36 +6,35 @@ No external dependencies beyond requests + BeautifulSoup (stdlib-compatible fall
 import json
 import re
 import html as html_mod
-from datetime import datetime
+import unicodedata
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import requests
 
-# Gupy API — public, no auth required
-GUPY_API = "https://portal.api.gupy.io/api/job"
+# The job search the public Gupy portal itself calls; no auth required
+GUPY_API = "https://portal.gupy.io/api/job-search/jobs"
 
 # Vagas.com.br — HTML scraping
 VAGAS_BASE = "https://www.vagas.com.br"
 
 
 def search_gupy(query, results_wanted=15, is_remote=False, location=""):
-    """Search Gupy's public API. Returns list of job dicts."""
+    """Search Gupy's public job search. Returns list of job dicts; raises if it fails."""
     jobs = []
     offset = 0
-    per_page = 10  # API caps at 10
+    per_page = 20
 
     while len(jobs) < results_wanted:
-        params = {"name": query, "offset": offset, "limit": per_page}
-        if location:
+        params = {"jobName": query, "offset": offset, "limit": per_page}
+        if is_remote:
+            params["workplaceType"] = "remote"
+        if location and location.lower() not in ("brazil", "brasil", "remote"):
             params["state"] = location
 
-        try:
-            resp = requests.get(GUPY_API, params=params, timeout=15)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as e:
-            print(f"[Gupy] Error fetching offset {offset}: {e}")
-            break
+        resp = requests.get(GUPY_API, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
 
         items = data.get("data", [])
         total = data.get("pagination", {}).get("total", 0)
@@ -45,9 +44,6 @@ def search_gupy(query, results_wanted=15, is_remote=False, location=""):
 
         for item in items:
             workplace = item.get("workplaceType", "")
-            if is_remote and workplace not in ("remote", "hybrid"):
-                continue
-
             # Extract salary from description HTML if present
             desc_html = item.get("description", "")
             salary = _extract_salary_from_html(desc_html)
@@ -84,7 +80,12 @@ def search_gupy(query, results_wanted=15, is_remote=False, location=""):
 
 
 def search_vagas(query, results_wanted=15, is_remote=False):
-    """Scrape Vagas.com.br search results. Returns list of job dicts."""
+    """Scrape Vagas.com.br search results. Returns list of job dicts; raises if it fails.
+
+    The site refuses its home-office filter to scripts, so remote roles are
+    picked from the description instead. Its search also matches loosely
+    ("engenheiro de dados" returns civil engineers), so titles are checked.
+    """
     try:
         from bs4 import BeautifulSoup
     except ImportError:
@@ -93,21 +94,15 @@ def search_vagas(query, results_wanted=15, is_remote=False):
 
     jobs = []
     page = 1
+    looked_up = 0  # detail pages fetched, capped to stay polite
     slug = quote(query.replace(" ", "-"))
 
-    while len(jobs) < results_wanted:
-        url = f"{VAGAS_BASE}/vagas-de-{slug}?pagina={page}&ordenar_por=mais_recentes"
-        if is_remote:
-            url += "&m[]=100%25+Home+Office"
-
-        try:
-            resp = requests.get(url, timeout=15, headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-            })
-            resp.raise_for_status()
-        except Exception as e:
-            print(f"[Vagas] Error fetching page {page}: {e}")
-            break
+    while len(jobs) < results_wanted and page <= 3:
+        url = f"{VAGAS_BASE}/vagas-de-{slug}?pagina={page}"
+        resp = requests.get(url, timeout=15, headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+        })
+        resp.raise_for_status()
 
         soup = BeautifulSoup(resp.text, "html.parser")
         listings = soup.select("li.vaga")
@@ -121,22 +116,24 @@ def search_vagas(query, results_wanted=15, is_remote=False):
                 continue
 
             title = title_el.get("title", "") or title_el.get_text(strip=True)
+            if not _matches_query(title, query):
+                continue
             href = title_el.get("href", "")
             job_url = VAGAS_BASE + href if href.startswith("/") else href
 
             company_el = li.select_one("span.emprVaga")
             company = company_el.get_text(strip=True) if company_el else ""
 
-            location_el = li.select_one("span.vaga-local")
-            location = location_el.get_text(strip=True) if location_el else ""
+            location_el = li.select_one(".vaga-local")
+            location = next(location_el.stripped_strings, "") if location_el else ""
 
-            date_el = li.select_one("span.data-publicacao")
+            date_el = li.select_one(".data-publicacao")
             date_text = date_el.get_text(strip=True) if date_el else ""
 
             desc_el = li.select_one("div.detalhes")
             description = desc_el.get_text(strip=True) if desc_el else ""
 
-            jobs.append({
+            job = {
                 "title": title,
                 "company": company,
                 "location": location,
@@ -147,19 +144,25 @@ def search_vagas(query, results_wanted=15, is_remote=False):
                 "date_posted": _parse_br_date(date_text),
                 "description": description[:3000],
                 "is_remote": is_remote,
-            })
+            }
+
+            # The detail page has the full description (JSON-LD)
+            if looked_up >= 40:
+                return jobs
+            looked_up += 1
+            try:
+                _enrich_vagas_detail(job)
+            except Exception:
+                pass
+            if is_remote and not re.search(
+                    r"home[\s-]?office|remot[oa]|anywhere", f"{job['title']} {job['description']}", re.I):
+                continue
+            jobs.append(job)
 
             if len(jobs) >= results_wanted:
                 break
 
         page += 1
-
-    # Fetch full descriptions for top results (detail pages have JSON-LD)
-    for job in jobs[:min(results_wanted, 20)]:
-        try:
-            _enrich_vagas_detail(job)
-        except Exception:
-            pass
 
     return jobs
 
@@ -227,8 +230,26 @@ def _parse_date(iso_str):
         return ""
 
 
+def _fold(text):
+    """Lowercase without accents."""
+    return unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+
+
+def _matches_query(title, query):
+    """Every query word appears in the title by stem (engenheiro ~ engenharia)."""
+    title = _fold(title)
+    return all(re.search(rf"\b{re.escape(w[:5])}", title)
+               for w in re.findall(r"\w+", _fold(query)) if len(w) > 1 and w not in ("de", "da", "do"))
+
+
 def _parse_br_date(text):
-    """Parse Brazilian date format like '16/01/2026'."""
+    """Parse '16/01/2026', 'Hoje', 'Ontem' or 'Há 4 dias'."""
+    relative = {"hoje": 0, "ontem": 1}.get(_fold(text or "").strip())
+    ago = re.match(r"ha (\d+) dia", _fold(text or "").strip())
+    if ago:
+        relative = int(ago.group(1))
+    if relative is not None:
+        return (datetime.now() - timedelta(days=relative)).strftime("%Y-%m-%d")
     try:
         return datetime.strptime(text.strip(), "%d/%m/%Y").strftime("%Y-%m-%d")
     except (ValueError, AttributeError):

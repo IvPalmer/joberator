@@ -2,7 +2,7 @@
 
 Job search automation platform with smart matching and a visual dashboard.
 
-Search LinkedIn, Indeed, Google Jobs, Gupy, and Vagas.com.br — with profile-based scoring and application tracking.
+Search LinkedIn, Indeed, Gupy, and Vagas.com.br — with profile-based scoring and application tracking.
 
 ## Setup
 
@@ -61,8 +61,8 @@ Opens at `http://localhost:5151`.
 ### Multi-Platform Search
 - **LinkedIn** — Global remote + regional results
 - **Indeed** — Regional (e.g., br.indeed.com for Brazil)
-- **Google Jobs** — Aggregated listings
-- **Gupy** — Brazilian tech job platform (public API)
+- **Google Jobs** — Off by default: Google currently blocks the scraper, so it usually returns nothing
+- **Gupy** — Brazilian tech job platform (the search its public portal uses)
 - **Vagas.com.br** — Brazilian job board (web scraping)
 
 ### Smart Matching
@@ -162,11 +162,8 @@ The `/guia` review page is always public; everything else requires the password 
 
 ## Troubleshooting
 
-**"Database not found" on dashboard start**
-Run `bash scripts/install.sh` to initialize the database.
-
 **No search results / only LinkedIn results**
-Make sure all platforms are selected (colored chips in the sidebar). Brazilian platforms (Gupy, Vagas) need Market set to "Brazil".
+Each search lists how many jobs every platform returned; a platform that failed says so (hover for the error). Make sure all platforms are selected (colored chips in the sidebar). Brazilian platforms (Gupy, Vagas) need Market set to "Brazil".
 
 **LinkedIn cookie errors**
 Re-open LinkedIn in Chrome, make sure you're logged in, then re-run the profile sync command. The `li_at` cookie expires periodically.

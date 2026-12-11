@@ -27,6 +27,9 @@ from matching import (
     build_profile_fingerprint as _build_profile_fingerprint,
     generate_search_queries as _generate_search_queries,
     score_job as _score_job,
+    below_min_salary,
+    clean,
+    format_salary,
 )
 
 mcp = FastMCP("joberator-jobs")
@@ -78,7 +81,7 @@ def search_jobs(
     is_remote: bool = False,
     job_type: str = "",
     min_salary: int = 0,
-    sites: str = "linkedin,indeed,glassdoor,zip_recruiter,google",
+    sites: str = "linkedin,indeed",
     country: str = "USA",
     linkedin_fetch_description: bool = True,
     distance: int = 50,
@@ -93,7 +96,8 @@ def search_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin,indeed,glassdoor,zip_recruiter,google
+        sites: Comma-separated job boards: linkedin,indeed. glassdoor, zip_recruiter and google
+            are accepted but block this search and usually return nothing
         country: Country for Indeed search (default USA)
         linkedin_fetch_description: Fetch full job descriptions from LinkedIn (slower but more detail)
         distance: Distance in miles from location (default 50)
@@ -153,11 +157,7 @@ def search_jobs(
 
     # Filter by minimum salary if set
     if min_salary > 0:
-        if "min_amount" in jobs.columns:
-            jobs = jobs[
-                (jobs["min_amount"].isna())
-                | (jobs["min_amount"] >= min_salary)
-            ]
+        jobs = jobs[[not below_min_salary(job, min_salary) for _, job in jobs.iterrows()]]
 
     # Sort by date posted (newest first)
     if "date_posted" in jobs.columns:
@@ -168,23 +168,14 @@ def search_jobs(
     output_lines.append(f"*{len(jobs)} jobs found across {', '.join(site_list)}*\n")
 
     for i, (_, job) in enumerate(jobs.iterrows(), 1):
-        title = job.get("title", "Unknown")
-        company = job.get("company", "Unknown")
-        loc = job.get("location", "N/A")
-        site = job.get("site", "")
-        url = job.get("job_url", "")
-        posted = job.get("date_posted", "")
-        desc = job.get("description", "")
-        min_amt = job.get("min_amount", "")
-        max_amt = job.get("max_amount", "")
-
-        salary_str = ""
-        if min_amt and max_amt:
-            salary_str = f"${min_amt:,.0f} - ${max_amt:,.0f}"
-        elif min_amt:
-            salary_str = f"${min_amt:,.0f}+"
-        elif max_amt:
-            salary_str = f"Up to ${max_amt:,.0f}"
+        title = clean(job.get("title")) or "Unknown"
+        company = clean(job.get("company")) or "Unknown"
+        loc = clean(job.get("location")) or "N/A"
+        site = clean(job.get("site"))
+        url = clean(job.get("job_url"))
+        posted = clean(job.get("date_posted"))
+        desc = clean(job.get("description"))
+        salary_str = format_salary(job)
 
         output_lines.append(f"## {i}. {title}")
         output_lines.append(f"**Company:** {company}")
@@ -232,6 +223,10 @@ def save_job(
         notes: Personal notes about this job
     """
     conn = sqlite3.connect(DB_PATH)
+    existing = url and conn.execute("SELECT id, status FROM jobs WHERE url = ?", (url,)).fetchone()
+    if existing:
+        conn.close()
+        return f"Already saved as job #{existing[0]} (status: {existing[1]})"
     cur = conn.execute(
         """INSERT INTO jobs (title, company, location, url, salary, source, description, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -871,7 +866,7 @@ def match_jobs(
     is_remote: bool = False,
     job_type: str = "",
     min_salary: int = 0,
-    sites: str = "linkedin,indeed,glassdoor,zip_recruiter,google",
+    sites: str = "linkedin,indeed",
     country: str = "USA",
     distance: int = 50,
 ) -> str:
@@ -889,7 +884,8 @@ def match_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin,indeed,glassdoor,zip_recruiter,google
+        sites: Comma-separated job boards: linkedin,indeed. glassdoor, zip_recruiter and google
+            are accepted but block this search and usually return nothing
         country: Country for Indeed search (default USA)
         distance: Distance in miles from location (default 50)
     """
@@ -966,19 +962,20 @@ def match_jobs(
         jobs = jobs.drop_duplicates(subset=["job_url"], keep="first")
 
     # Filter by minimum salary
-    if min_salary > 0 and "min_amount" in jobs.columns:
-        jobs = jobs[(jobs["min_amount"].isna()) | (jobs["min_amount"] >= min_salary)]
+    if min_salary > 0:
+        jobs = jobs[[not below_min_salary(job, min_salary) for _, job in jobs.iterrows()]]
 
     # Score every job
     scored_jobs = []
     for _, job in jobs.iterrows():
-        desc = str(job.get("description", ""))
-        title = str(job.get("title", ""))
+        desc = clean(job.get("description"))
+        title = clean(job.get("title"))
         total, pct, breakdown = _score_job(desc, title, fp)
         scored_jobs.append((total, pct, breakdown, job))
 
     # Sort by score descending
-    scored_jobs.sort(key=lambda x: x[0], reverse=True)
+    # US-only roles go last, whatever they score
+    scored_jobs.sort(key=lambda x: ("blocked" not in x[2], x[0]), reverse=True)
 
     # Format output
     full_name = f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip()
@@ -991,22 +988,13 @@ def match_jobs(
     output_lines.append(f"*{len(scored_jobs)} unique jobs scored*\n")
 
     for i, (total, pct, breakdown, job) in enumerate(scored_jobs[:30], 1):
-        title = job.get("title", "Unknown")
-        company = job.get("company", "Unknown")
-        loc = job.get("location", "N/A")
-        site = job.get("site", "")
-        url = job.get("job_url", "")
-        posted = job.get("date_posted", "")
-        min_amt = job.get("min_amount", "")
-        max_amt = job.get("max_amount", "")
-
-        salary_str = ""
-        if min_amt and max_amt:
-            salary_str = f"${min_amt:,.0f} - ${max_amt:,.0f}"
-        elif min_amt:
-            salary_str = f"${min_amt:,.0f}+"
-        elif max_amt:
-            salary_str = f"Up to ${max_amt:,.0f}"
+        title = clean(job.get("title")) or "Unknown"
+        company = clean(job.get("company")) or "Unknown"
+        loc = clean(job.get("location")) or "N/A"
+        site = clean(job.get("site"))
+        url = clean(job.get("job_url"))
+        posted = clean(job.get("date_posted"))
+        salary_str = format_salary(job)
 
         # Match bar visualization
         bar_filled = round(pct / 5)
@@ -1014,6 +1002,9 @@ def match_jobs(
 
         output_lines.append(f"## {i}. {title}")
         output_lines.append(f"**Match: {pct}%** `{bar}`")
+
+        if breakdown.get("blocked"):
+            output_lines.append(f"**US only:** {breakdown['blocked']}")
 
         # Show what matched
         match_details = []

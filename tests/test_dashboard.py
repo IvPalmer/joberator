@@ -1,0 +1,132 @@
+"""Dashboard API, config and search-assembly checks on a throwaway home. No network.
+
+    mcp/.venv/bin/python tests/test_dashboard.py
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import urllib.error
+import urllib.request
+from http.server import HTTPServer
+
+os.environ["HOME"] = tempfile.mkdtemp()  # before import: the paths are read at load
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location("kanban", os.path.join(ROOT, "scripts", "kanban.py"))
+kanban = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kanban)
+kanban._ensure_schema()
+
+server = HTTPServer(("127.0.0.1", 0), kanban.Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def call(method, path, body=None, ctype="application/json"):
+    data = body.encode() if isinstance(body, str) else json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", data=data, method=method,
+                                 headers={"Content-Type": ctype} if data else {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as res:
+            return res.status, json.loads(res.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_jobs_api():
+    status, made = call("POST", "/api/jobs", {"title": "T", "company": None, "url": "https://e.com/1"})
+    assert status == 200
+    assert call("POST", "/api/jobs", {"title": "T", "url": "https://e.com/1"})[0] == 409
+    assert call("POST", "/api/jobs", {})[0] == 400
+    assert call("POST", "/api/jobs", "{oops")[0] == 400
+    job = f"/api/jobs/{made['id']}"
+    assert call("PATCH", job, {"status": "applied"})[0] == 200
+    assert call("PATCH", job, {"status": "zzz"})[0] == 400
+    assert call("PATCH", "/api/jobs/999", {"status": "applied"})[0] == 404
+    assert call("GET", "/api/jobs")[1][0]["status"] == "applied"
+    assert call("DELETE", job)[0] == 200
+    assert call("DELETE", job)[0] == 404
+    assert call("GET", "/api/nope")[0] == 404
+
+
+def test_other_sites_cannot_write():
+    # what a cross-origin form can send without a preflight
+    assert call("POST", "/api/jobs", '{"title": "x"}', "text/plain")[0] == 415
+    assert call("GET", "/api/jobs")[1] == []
+    # and the preflight for the rest is never granted
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/api/jobs", method="OPTIONS")
+    with urllib.request.urlopen(req, timeout=5) as res:
+        assert not [h for h in res.headers if h.lower().startswith("access-control")]
+
+
+def test_config_rejects_bad_shape_and_keeps_run_times():
+    assert call("PUT", "/api/config", [])[0] == 400
+    cron = {"name": "a", "search_params": {"search_term": "x"}, "enabled": True, "last_run": None}
+    _, saved = call("PUT", "/api/config", {**kanban.load_config(), "cron_jobs": [cron, dict(cron)]})
+    page = saved["config"]
+    first = page["cron_jobs"][0]["id"]
+    # the scheduler finishes a run; the page, loaded before it, renames and pauses the search
+    kanban.mark_cron_run(first, "2026-12-01T10:00:00")
+    page["cron_jobs"][0].update(enabled=False, name="renamed")
+    call("PUT", "/api/config", page)
+    stored = kanban.load_config()["cron_jobs"]
+    assert stored[0]["last_run"] == "2026-12-01T10:00:00" and stored[0]["enabled"] is False
+    assert stored[1]["last_run"] is None  # an identical schedule is still its own
+    # and the other way round: recording a run keeps the pause
+    kanban.mark_cron_run(first, "2026-12-02T10:00:00")
+    assert kanban.load_config()["cron_jobs"][0]["enabled"] is False
+
+
+def test_search():
+    import pandas as pd
+    calls = []
+
+    def scrape_jobs(**kw):
+        calls.append(kw)
+        if "linkedin" not in kw["site_name"]:
+            return pd.DataFrame()
+        nan = float("nan")
+        return pd.DataFrame([
+            {"site": "linkedin", "title": "Data Engineer", "company": nan, "job_url": "https://e.com/us",
+             "description": "Python SQL. Must be authorized to work in the United States.", "min_amount": nan},
+            {"site": "linkedin", "title": "Data Engineer", "company": "Acme", "job_url": "https://e.com/br",
+             "description": "Python", "min_amount": 5000, "max_amount": nan, "currency": "BRL", "interval": "monthly"},
+            {"site": "linkedin", "title": "Low", "company": "Acme", "job_url": "https://e.com/low",
+             "description": "", "max_amount": 20000, "currency": "USD", "interval": "yearly"},
+        ])
+
+    def down(*a, **kw):
+        raise RuntimeError("404 Not Found")
+
+    real = {m: sys.modules.get(m) for m in ("jobspy", "brazil_scrapers")}
+    sys.modules["jobspy"] = types.SimpleNamespace(scrape_jobs=scrape_jobs)
+    sys.modules["brazil_scrapers"] = types.SimpleNamespace(search_gupy=down, search_vagas=lambda *a, **k: [])
+    try:
+        assert "error" in kanban.run_search({})
+        with open(kanban.PROFILE_PATH, "w") as f:
+            json.dump({"first_name": "A", "location": "Brazil", "skills": ["Python", "SQL"]}, f)
+        # a schedule saved without country, sites or period
+        out = kanban.run_search({"search_term": "data engineer", "min_salary": 50000})
+        urls = [j["url"] for j in out["jobs"]]
+        assert urls == ["https://e.com/br", "https://e.com/us"], urls  # blocked last, known-low dropped
+        assert out["jobs"][0]["salary"] == "BRL 5,000+ / monthly"
+        assert out["jobs"][1]["company"] == "" and out["jobs"][1]["breakdown"]["blocked"]
+        assert calls[0]["location"] == "Brazil" and calls[1]["country_indeed"] == "Brazil"
+        chips = {q["query"]: q for q in out["queries"]}
+        assert chips["data engineer (gupy)"]["error"] == "404 Not Found"
+        assert chips["data engineer remote (indeed)"]["count"] == 0
+        calls.clear()
+        kanban.run_search({"search_term": "x", "country": "worldwide"})
+        assert [c["site_name"] for c in calls] == [["linkedin"]] and "location" not in calls[0]
+    finally:
+        for name, module in real.items():
+            sys.modules.pop(name) if module is None else sys.modules.update({name: module})
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(name, "OK")
