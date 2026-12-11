@@ -44,8 +44,8 @@ _PER_YEAR = {"yearly": 1, "monthly": 12, "weekly": 52, "daily": 260, "hourly": 2
 
 
 def annual_usd(job):
-    """Top of the range in USD per year, or None when currency or period is not known USD."""
-    amount = _amount(job.get("max_amount")) or _amount(job.get("min_amount"))
+    """Top of the range in USD per year, or None when the top, currency or period is unknown."""
+    amount = _amount(job.get("max_amount"))
     factor = _PER_YEAR.get(clean(job.get("interval")))
     if not amount or not factor or clean(job.get("currency")) != "USD":
         return None
@@ -63,15 +63,19 @@ _US = r"(?:(?i:united states)|U\.S\.A?\.?|USA?)(?!\w)"
 _US_ONLY = re.compile(
     rf"(?i:authori[sz]ed to work in (?:the )?){_US}"
     rf"|(?i:must (?:reside|live|be (?:based|located)) in (?:the )?){_US}"
-    rf"|{_US}(?i: (?:citizens?(?:hip)? (?:only|required)|residents? only|only))"
+    rf"|(?i:must be (?:an? )?){_US}(?i: citizens?)"
+    rf"|{_US}(?i: (?:citizens?(?:hip)? (?:only|(?:is )?required)|residents? only|only))"
 )
-_OPEN_ELSEWHERE = re.compile(r"latam|latin america|bra[sz]il|worldwide|anywhere", re.I)
+_NOT_REQUIRED = re.compile(r"\b(?:not|n't|no need|never|without)\b[^.;]*$", re.I)
+_OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|worldwide|anywhere", re.I)
 
 
 def work_auth_blocker(text: str) -> str:
     """The sentence that limits a job to people in the US, or ""."""
-    for sentence in re.split(r"(?<=[a-z)][.!?])\s+|\n", text):
-        if _US_ONLY.search(sentence) and not _OPEN_ELSEWHERE.search(sentence):
+    # A period ends the sentence unless it belongs to "U.S."
+    for sentence in re.split(r"(?:(?<!U\.S)[.!?]|(?<=U\.S)\.(?=\s+[A-Z]))\s+|\n", text):
+        hit = _US_ONLY.search(sentence)
+        if hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence):
             return sentence.strip()[:200]
     return ""
 

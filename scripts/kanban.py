@@ -10,6 +10,7 @@ import sys
 import sqlite3
 import subprocess
 import threading
+import uuid
 import webbrowser
 from datetime import datetime, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -78,27 +79,28 @@ def save_config(cfg):
 _config_lock = threading.Lock()
 
 
-def _same_cron(a, b):
-    return a.get("name") == b.get("name") and a.get("search_params") == b.get("search_params")
+def add_cron_ids(cfg):
+    for cron in cfg["cron_jobs"]:
+        cron.setdefault("id", uuid.uuid4().hex)
+    return cfg
 
 
 def save_config_from_page(cfg):
     """Save the page's config, keeping run times the scheduler recorded since it loaded."""
     with _config_lock:
-        for stored in load_config()["cron_jobs"]:
-            for cron in cfg["cron_jobs"]:
-                if _same_cron(cron, stored):
-                    cron["last_run"] = max(cron.get("last_run") or "", stored.get("last_run") or "") or None
+        ran = {c.get("id"): c.get("last_run") for c in load_config()["cron_jobs"]}
+        for cron in add_cron_ids(cfg)["cron_jobs"]:
+            cron["last_run"] = max(cron.get("last_run") or "", ran.get(cron["id"]) or "") or None
         save_config(cfg)
 
 
-def mark_cron_run(cron, when):
+def mark_cron_run(cron_id, when):
     """Record a run on the current config, not on the copy loaded before the search."""
     with _config_lock:
         cfg = load_config()
-        for stored in cfg["cron_jobs"]:
-            if _same_cron(stored, cron):
-                stored["last_run"] = when
+        for cron in cfg["cron_jobs"]:
+            if cron.get("id") == cron_id:
+                cron["last_run"] = when
         save_config(cfg)
 
 
@@ -2277,6 +2279,7 @@ async function saveCronJob() {
   const old = editing ? config.cron_jobs[editingCronId] : {};
   const d = config.search_defaults || {};
   const cron = {
+    ...old,
     name: $('cron-name').value.trim() || 'Search',
     schedule: $('cron-schedule').value,
     enabled: editing ? !!old.enabled : true,
@@ -2377,7 +2380,8 @@ async function putConfig() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(config)
   });
-  if (!res.ok) toast('Could not save settings', 'error');
+  if (res.ok) config = (await res.json()).config;
+  else toast('Could not save settings', 'error');
   return res.ok;
 }
 
@@ -2408,7 +2412,6 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, data, status=200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(json.dumps(data, default=str).encode())
 
@@ -2417,10 +2420,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(html.encode())
-
-    def _read_body(self):
-        length = int(self.headers.get("Content-Length", 0))
-        return json.loads(self.rfile.read(length)) if length else {}
 
     def _json_body(self):
         """The request's JSON object, or None after answering 4xx.
@@ -2439,6 +2438,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "bad request"}, 400)
             return None
         return body
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length)) if length else {}
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -2529,7 +2532,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "bad request"}, 400)
                 return
             save_config_from_page(cfg)
-            self._json({"ok": True})
+            self._json({"ok": True, "config": cfg})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -2561,10 +2564,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_OPTIONS(self):
+        # Dashboard and API are same-origin; no cross-origin access is granted.
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
 
@@ -2580,6 +2581,10 @@ def run_cron_scheduler():
         "2d": 2 * 24 * 3600,
         "weekly": 7 * 24 * 3600,
     }
+
+    with _config_lock:  # schedules saved before they had ids
+        if os.path.exists(CONFIG_PATH):
+            save_config(add_cron_ids(load_config()))
 
     while True:
         time.sleep(60)  # Check every minute
@@ -2637,7 +2642,7 @@ def run_cron_scheduler():
                         print(f"[cron] Ran '{cron.get('name')}': {len(result.get('jobs',[]))} found, {saved_count} saved")
                     except Exception as e:
                         print(f"[cron] Error running '{cron.get('name')}': {e}")
-                    mark_cron_run(cron, now.isoformat()[:19])
+                    mark_cron_run(cron.get("id"), now.isoformat()[:19])
         except Exception as e:
             print(f"[cron] Scheduler error: {e}")
 

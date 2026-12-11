@@ -55,21 +55,27 @@ def test_other_sites_cannot_write():
     # what a cross-origin form can send without a preflight
     assert call("POST", "/api/jobs", '{"title": "x"}', "text/plain")[0] == 415
     assert call("GET", "/api/jobs")[1] == []
+    # and the preflight for the rest is never granted
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/api/jobs", method="OPTIONS")
+    with urllib.request.urlopen(req, timeout=5) as res:
+        assert not [h for h in res.headers if h.lower().startswith("access-control")]
 
 
 def test_config_rejects_bad_shape_and_keeps_run_times():
     assert call("PUT", "/api/config", [])[0] == 400
     cron = {"name": "a", "search_params": {"search_term": "x"}, "enabled": True, "last_run": None}
-    page = {**kanban.load_config(), "cron_jobs": [cron]}
-    assert call("PUT", "/api/config", page)[0] == 200
-    # the scheduler finishes a run; the page, loaded before it, pauses the search
-    kanban.mark_cron_run(cron, "2026-12-01T10:00:00")
-    page["cron_jobs"][0]["enabled"] = False
+    _, saved = call("PUT", "/api/config", {**kanban.load_config(), "cron_jobs": [cron, dict(cron)]})
+    page = saved["config"]
+    first = page["cron_jobs"][0]["id"]
+    # the scheduler finishes a run; the page, loaded before it, renames and pauses the search
+    kanban.mark_cron_run(first, "2026-12-01T10:00:00")
+    page["cron_jobs"][0].update(enabled=False, name="renamed")
     call("PUT", "/api/config", page)
-    stored = kanban.load_config()["cron_jobs"][0]
-    assert stored["last_run"] == "2026-12-01T10:00:00" and stored["enabled"] is False
+    stored = kanban.load_config()["cron_jobs"]
+    assert stored[0]["last_run"] == "2026-12-01T10:00:00" and stored[0]["enabled"] is False
+    assert stored[1]["last_run"] is None  # an identical schedule is still its own
     # and the other way round: recording a run keeps the pause
-    kanban.mark_cron_run(cron, "2026-12-02T10:00:00")
+    kanban.mark_cron_run(first, "2026-12-02T10:00:00")
     assert kanban.load_config()["cron_jobs"][0]["enabled"] is False
 
 
@@ -88,7 +94,7 @@ def test_search():
             {"site": "linkedin", "title": "Data Engineer", "company": "Acme", "job_url": "https://e.com/br",
              "description": "Python", "min_amount": 5000, "max_amount": nan, "currency": "BRL", "interval": "monthly"},
             {"site": "linkedin", "title": "Low", "company": "Acme", "job_url": "https://e.com/low",
-             "description": "", "min_amount": 20000, "currency": "USD", "interval": "yearly"},
+             "description": "", "max_amount": 20000, "currency": "USD", "interval": "yearly"},
         ])
 
     def down(*a, **kw):

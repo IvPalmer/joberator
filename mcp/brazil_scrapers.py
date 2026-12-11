@@ -94,6 +94,7 @@ def search_vagas(query, results_wanted=15, is_remote=False):
 
     jobs = []
     page = 1
+    looked_up = 0  # detail pages fetched, capped to stay polite
     slug = quote(query.replace(" ", "-"))
 
     while len(jobs) < results_wanted and page <= 3:
@@ -132,7 +133,7 @@ def search_vagas(query, results_wanted=15, is_remote=False):
             desc_el = li.select_one("div.detalhes")
             description = desc_el.get_text(strip=True) if desc_el else ""
 
-            jobs.append({
+            job = {
                 "title": title,
                 "company": company,
                 "location": location,
@@ -143,23 +144,26 @@ def search_vagas(query, results_wanted=15, is_remote=False):
                 "date_posted": _parse_br_date(date_text),
                 "description": description[:3000],
                 "is_remote": is_remote,
-            })
+            }
+
+            # The detail page has the full description (JSON-LD)
+            if looked_up >= 40:
+                return jobs
+            looked_up += 1
+            try:
+                _enrich_vagas_detail(job)
+            except Exception:
+                pass
+            if is_remote and not re.search(
+                    r"home[\s-]?office|remot[oa]|anywhere", f"{job['title']} {job['description']}", re.I):
+                continue
+            jobs.append(job)
 
             if len(jobs) >= results_wanted:
                 break
 
         page += 1
 
-    # Fetch full descriptions for top results (detail pages have JSON-LD)
-    for job in jobs[:min(results_wanted, 20)]:
-        try:
-            _enrich_vagas_detail(job)
-        except Exception:
-            pass
-
-    if is_remote:
-        jobs = [j for j in jobs if re.search(
-            r"home[\s-]?office|remot[oa]|anywhere", f"{j['title']} {j['description']}", re.I)]
     return jobs
 
 

@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mcp"))
 
 from brazil_scrapers import _matches_query, _parse_br_date
-from matching import (annual_usd, build_profile_fingerprint, clean, format_salary,
+from matching import (annual_usd, below_min_salary, build_profile_fingerprint, clean, format_salary,
                       score_job, work_auth_blocker)
 
 
@@ -49,9 +49,11 @@ def test_seniority_comes_from_the_advertised_role():
 
 def test_work_auth_blocker():
     blocked = ["Must be authorized to work in the United States.", "US citizens only", "Remote (US only)",
-               "You must reside in the U.S. to apply"]
+               "You must reside in the U.S. to apply",
+               "Candidates must be US citizens.", "Candidates must reside in the US. We work worldwide."]
     fine = ["Remote worldwide", "Join us only if you like data", "No visa sponsorship is provided",
-            "Must be based in the US, Canada or Latin America", "Authorized to work in Brazil"]
+            "Must be based in the US, Canada or Latin America", "Authorized to work in Brazil",
+            "You do not need to be authorized to work in the United States."]
     for t in blocked:
         assert work_auth_blocker(t), t
     for t in fine:
@@ -69,7 +71,10 @@ def test_salary():
     assert annual_usd({"max_amount": 60, "min_amount": 50, "currency": "USD", "interval": "hourly"}) == 124800
     # unknown currency or period is unknown, never zero
     assert annual_usd({"min_amount": 5000, "currency": "BRL", "interval": "monthly"}) is None
-    assert annual_usd({"min_amount": 5000, "currency": "USD"}) is None
+    assert annual_usd({"max_amount": 5000, "currency": "USD"}) is None
+    # "50,000+" may still pay more than the minimum asked
+    assert not below_min_salary({"min_amount": 50000, "currency": "USD", "interval": "yearly"}, 60000)
+    assert below_min_salary({"max_amount": 50000, "currency": "USD", "interval": "yearly"}, 60000)
 
 
 def test_clean():
@@ -84,6 +89,19 @@ def test_vagas_helpers():
     assert _parse_br_date("27/11/2026") == "2026-11-27"
     assert len(_parse_br_date("Há 4 dias")) == 10 and len(_parse_br_date("Hoje")) == 10
     assert _parse_br_date("?") == ""
+
+
+def test_vagas_remote_is_filtered_before_the_limit():
+    import brazil_scrapers as br
+    row = '<li class="vaga"><a class="link-detalhes-vaga" title="Engenheiro de Dados" href="/v{0}"></a><div class="detalhes">{1}</div></li>'
+    real = br.requests, br._enrich_vagas_detail
+    br.requests = type("R", (), {"get": staticmethod(lambda *a, **k: type("P", (), {
+        "text": row.format(1, "Presencial") + row.format(2, "100% Home Office"), "raise_for_status": lambda self: None})())})
+    br._enrich_vagas_detail = lambda job: None
+    try:
+        assert [j["job_url"][-2:] for j in br.search_vagas("engenheiro de dados", 1, is_remote=True)] == ["v2"]
+    finally:
+        br.requests, br._enrich_vagas_detail = real
 
 
 if __name__ == "__main__":
