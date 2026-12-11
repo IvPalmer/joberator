@@ -100,7 +100,7 @@ DEFAULT_CONFIG = {
         "hours_old": 4320,
         "job_type": "",
         "min_salary": 0,
-        "sites": "linkedin,indeed,gupy,vagas",
+        "sites": "linkedin,indeed,gupy",
         "country": "Brazil",
         "distance": 50,
     },
@@ -228,8 +228,8 @@ def run_search(params):
     """Run a job search using jobspy + brazilian scrapers + scoring engine."""
     from jobspy import scrape_jobs
     from matching import (below_min_salary, build_profile_fingerprint, clean, format_salary,
-                          generate_search_queries, score_job)
-    from brazil_scrapers import search_gupy, search_vagas
+                          generate_search_queries, merge_duplicates, score_job)
+    from brazil_scrapers import portuguese_queries, search_gupy, search_vagas
 
     profile = get_profile()
     if not profile:
@@ -256,57 +256,27 @@ def run_search(params):
 
     # Separate Brazilian scrapers from jobspy sites
     brazil_sites = {"gupy", "vagas"}
-    jobspy_sites = {"linkedin", "indeed", "google"}
+    jobspy_sites = {"linkedin", "indeed"}
     native_remote_sites = {"linkedin"}
-    text_remote_sites = {"indeed", "google"}
+    text_remote_sites = {"indeed"}
     oldest = (datetime.now() - timedelta(hours=hours_old)).strftime("%Y-%m-%d") if hours_old > 0 else ""
 
+    queries_used = [{"query": f"{s} (no longer searched)", "count": 0, "error": "this board blocks the search"}
+                        for s in site_list if s not in brazil_sites | jobspy_sites]
     br_site_list = [s for s in site_list if s in brazil_sites]
     js_site_list = [s for s in site_list if s in jobspy_sites]
 
-    # Portuguese equivalents for common English job titles (for BR platforms)
-    _title_pt = {
-        "analytics engineer": "engenheiro de dados",
-        "data analytics engineer": "engenheiro de dados",
-        "data engineer": "engenheiro de dados",
-        "data analyst": "analista de dados",
-        "data analytics": "analista de dados",
-        "business intelligence": "business intelligence",
-        "business intelligence analyst": "analista BI",
-        "software engineer": "engenheiro de software",
-        "full stack developer": "desenvolvedor full stack",
-        "frontend developer": "desenvolvedor frontend",
-        "backend developer": "desenvolvedor backend",
-        "web developer": "desenvolvedor web",
-        "web designer": "web designer",
-        "product manager": "gerente de produto",
-        "project manager": "gerente de projetos",
-        "devops engineer": "engenheiro devops",
-        "machine learning": "machine learning",
-        "qa engineer": "analista de qualidade",
-    }
-
-    def _get_br_queries(q):
-        """Get Portuguese query variants for Brazilian platforms."""
-        ql = q.lower().strip()
-        variants = [q]  # always include original
-        for en, pt in _title_pt.items():
-            if en in ql:
-                variants.append(pt)
-                break
-        return list(dict.fromkeys(variants))  # dedupe preserving order
-
     all_jobs = []
-    queries_used = []
     for query in queries:
         # --- Brazilian scrapers (use PT variants) ---
-        br_queries = _get_br_queries(query) if br_site_list else []
+        br_queries = portuguese_queries(query) if br_site_list else []
         for br_site in br_site_list:
             for br_q in br_queries:
                 try:
                     if br_site == "gupy":
                         br_jobs = search_gupy(br_q, results_wanted=results_wanted,
-                                              is_remote=is_remote, location=params.get("location", ""))
+                                              is_remote=is_remote, location=params.get("location", ""),
+                                              job_type=params.get("job_type", ""))
                     elif br_site == "vagas":
                         br_jobs = search_vagas(br_q, results_wanted=results_wanted,
                                                is_remote=is_remote)
@@ -408,6 +378,8 @@ def run_search(params):
             "breakdown": breakdown,
         })
 
+    # The same posting on two boards shows once
+    scored_jobs = merge_duplicates(scored_jobs)
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
 
@@ -947,6 +919,7 @@ HTML = r"""<!DOCTYPE html>
   .match-tag.tech { background: var(--purple-dim); color: var(--purple); }
   .match-tag.domain { background: var(--green-dim); color: var(--green); }
 
+  .job-card-result .also-on { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
   .job-card-result .card-footer {
     display: flex;
     align-items: center;
@@ -1515,9 +1488,8 @@ HTML = r"""<!DOCTYPE html>
         <div class="site-chips" id="site-chips">
           <span class="site-chip active" data-site="linkedin">LinkedIn</span>
           <span class="site-chip active" data-site="indeed">Indeed</span>
-          <span class="site-chip" data-site="google" title="Google blocks this search; it usually returns nothing">Google</span>
           <span class="site-chip active" data-site="gupy">Gupy</span>
-          <span class="site-chip active" data-site="vagas">Vagas.com.br</span>
+          <span class="site-chip" data-site="vagas" title="Rarely has remote tech roles; slow">Vagas.com.br</span>
         </div>
       </div>
 
@@ -1591,7 +1563,7 @@ HTML = r"""<!DOCTYPE html>
         </div>
         <div class="form-group full-width">
           <label>Default sites (comma-separated)</label>
-          <input type="text" id="cfg-sites" value="linkedin,indeed,gupy,vagas">
+          <input type="text" id="cfg-sites" value="linkedin,indeed,gupy">
         </div>
         <div class="form-group full-width">
           <div class="toggle-row">
@@ -1678,11 +1650,11 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <div class="form-group">
       <label>Sites (comma-separated)</label>
-      <input type="text" id="cron-sites" value="linkedin,indeed,gupy,vagas">
+      <input type="text" id="cron-sites" value="linkedin,indeed,gupy">
     </div>
     <div class="form-group">
       <label>Min match score to auto-save (%)</label>
-      <input type="number" id="cron-min-score" value="50" min="0" max="100">
+      <input type="number" id="cron-min-score" value="40" min="0" max="100">
     </div>
     <div style="display:flex;gap:8px;margin-top:16px">
       <button class="btn btn-primary" style="flex:1" onclick="saveCronJob()">Save</button>
@@ -1744,7 +1716,7 @@ function applyDefaults() {
   $('s-country').value = d.country || 'worldwide';
 
   // Set site chips
-  const activeSites = (d.sites || 'linkedin,indeed,gupy,vagas').split(',').map(s=>s.trim());
+  const activeSites = (d.sites || 'linkedin,indeed,gupy').split(',').map(s=>s.trim());
   document.querySelectorAll('.site-chip').forEach(chip => {
     chip.classList.toggle('active', activeSites.includes(chip.dataset.site));
   });
@@ -1836,10 +1808,10 @@ function getSearchParams() {
   const $ = id => document.getElementById(id);
   const region = $('s-country').value;
 
-  // When "Worldwide", only use globally-capable boards (LinkedIn, Google)
+  // When "Worldwide", only use boards that search beyond one country
   let sites;
   if (region === 'worldwide') {
-    const globalSites = ['linkedin', 'google', 'gupy'];
+    const globalSites = ['linkedin', 'gupy'];
     sites = [...document.querySelectorAll('.site-chip.active')]
       .map(c => c.dataset.site)
       .filter(s => globalSites.includes(s))
@@ -1984,6 +1956,7 @@ function renderResults(data) {
         ${j.easy_apply ? '<span class="easy-apply-badge">easy apply</span>' : ''}
         ${(j.breakdown || {}).blocked ? `<span class="blocked-badge" title="${esc(j.breakdown.blocked)}">US only</span>` : ''}
       </div>`;
+    if ((j.also_on || []).length) html += `<div class="also-on">Also on ${j.also_on.map(o => esc(platformNames[srcKey(o.source)] || o.source)).join(', ')}</div>`;
 
     // Tags — max 5 total, deduplicate techs that already appear in skills
     const bd = j.breakdown || {};
@@ -2238,7 +2211,7 @@ function renderSettings() {
   $('cfg-results').value = d.results_wanted || 15;
   $('cfg-hours').value = d.hours_old ?? 4320;
   $('cfg-salary').value = d.min_salary || 0;
-  $('cfg-sites').value = d.sites || 'linkedin,indeed,gupy,vagas';
+  $('cfg-sites').value = d.sites || 'linkedin,indeed,gupy';
   $('cfg-remote').checked = !!d.is_remote;
 
   renderCronList();
@@ -2301,8 +2274,8 @@ function openCronModal(data) {
   $('cron-remote').checked = true;
   $('cron-jobtype').value = '';
   $('cron-salary').value = '0';
-  $('cron-sites').value = 'linkedin,indeed,gupy,vagas';
-  $('cron-min-score').value = '50';
+  $('cron-sites').value = 'linkedin,indeed,gupy';
+  $('cron-min-score').value = '40';
   $('cron-modal').classList.add('active');
 }
 
@@ -2320,8 +2293,8 @@ function editCron(idx) {
   $('cron-remote').checked = !!p.is_remote;
   $('cron-jobtype').value = p.job_type || '';
   $('cron-salary').value = p.min_salary || 0;
-  $('cron-sites').value = p.sites || 'linkedin,indeed,gupy,vagas';
-  $('cron-min-score').value = c.min_score || 50;
+  $('cron-sites').value = p.sites || 'linkedin,indeed,gupy';
+  $('cron-min-score').value = intOr(c.min_score, 40);
   $('cron-modal').classList.add('active');
 }
 
@@ -2340,7 +2313,7 @@ async function saveCronJob() {
     name: $('cron-name').value.trim() || 'Search',
     schedule: $('cron-schedule').value,
     enabled: editing ? !!old.enabled : true,
-    min_score: parseInt($('cron-min-score').value) || 50,
+    min_score: intOr($('cron-min-score').value, 40),
     last_run: null,
     search_params: {
       country: d.country || 'worldwide',
@@ -2755,7 +2728,7 @@ def run_cron_scheduler():
                         result = run_search(cron.get("search_params", {}))
                         if result.get("error"):
                             raise RuntimeError(result["error"])
-                        min_score = cron.get("min_score", 50)
+                        min_score = cron.get("min_score", 40)
 
                         # Auto-save jobs above min_score
                         saved_urls = set()

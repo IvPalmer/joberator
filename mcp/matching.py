@@ -4,13 +4,99 @@ No external dependencies — importable from both MCP server and dashboard.
 """
 
 import re
+import unicodedata
 from datetime import datetime
 
 
 def has_term(term: str, text: str) -> bool:
     """Whole-word match (plural allowed), so "go" is not in "ongoing" nor "sql" in "nosql"."""
+    if not term.strip():  # a skill in another script folds to nothing
+        return False
     plural = "s?" if len(term) > 3 else ""
     return re.search(rf"(?<![\w+#&]){re.escape(term)}{plural}(?![\w+#&])", text) is not None
+
+
+def fold(text: str) -> str:
+    """Lower case without accents: "Sênior" and "senior" compare equal."""
+    return unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+
+
+# Portuguese title words and their English equivalents, so "Engenheiro de Dados"
+# earns the title points of "Data Engineer". Keys are folded.
+_TITLE_EN = {
+    "engenheiro": "engineer", "engenheira": "engineer", "engenharia": "engineering",
+    "dados": "data", "analista": "analyst", "analise": "analytics",
+    "desenvolvedor": "developer", "desenvolvedora": "developer", "cientista": "scientist",
+    "arquiteto": "architect", "arquiteta": "architect", "gerente": "manager",
+    "produto": "product", "projetos": "project", "negocios": "business",
+    "inteligencia": "intelligence", "lider": "lead", "especialista": "specialist",
+    "coordenador": "coordinator", "coordenadora": "coordinator", "plataforma": "platform",
+}
+
+
+def english_title(title: str) -> str:
+    """The title with English equivalents of its Portuguese words appended."""
+    words = re.findall(r"\w+", fold(title))
+    extra = [_TITLE_EN[w] for w in words if w in _TITLE_EN]
+    return f"{title} {' '.join(extra)}" if extra else title
+
+
+def job_key(title: str, company: str) -> tuple:
+    """Identity of a posting across boards: same company and title, ignoring case and punctuation."""
+    def norm(text):  # keeps + and #: "C++ Developer" is not "C# Developer"
+        return " ".join(re.findall(r"[\w+#]+", fold(clean(text))))
+    return norm(company), norm(title)
+
+
+_NOT_A_CITY = {"remote", "remoto", "hybrid", "hibrido", "home office", "brazil", "brasil",
+               "united states", "usa", "us", "anywhere", "worldwide"}
+
+
+def _place(job: dict) -> tuple:
+    """(country, city) of a posting, each "" when unknown. Gupy and Vagas list only Brazil."""
+    loc = fold(clean(job.get("location")))
+    if job.get("source") in ("gupy", "vagas") or re.search(r"\bbra[sz]il\b", loc):
+        country = "br"
+    elif re.search(r"united states|\busa?\b", loc):
+        country = "us"
+    else:
+        country = ""
+    parts = [p.strip() for p in re.split(r"[,/|()]", loc) if p.strip()]
+    city = parts[0] if parts and parts[0] not in _NOT_A_CITY else ""
+    return country, city
+
+
+def _fits(a: str, b: str) -> bool:
+    return not a or not b or a == b
+
+
+def merge_duplicates(jobs: list) -> list:
+    """Keep the best-scored copy of each posting; the others become its "also_on" links.
+
+    jobs: dicts with title, company, location, source, url, score and breakdown. Only copies on
+    different boards whose country and city agree (or are unknown) merge: one board listing the same
+    title twice means two vacancies. Jobs without a company are kept as is. A US-only
+    restriction found in any copy stays on the kept one.
+    """
+    kept, groups = [], {}
+    for job in sorted(jobs, key=lambda j: j["score"], reverse=True):
+        key = job_key(job["title"], job["company"])
+        country, city = _place(job)
+        first = next((g for g in groups.get(key, []) if key[0] and job["source"] not in g["_boards"]
+                      and _fits(country, g["_country"]) and _fits(city, g["_city"])), None)
+        if first is None:
+            job.setdefault("also_on", [])
+            groups.setdefault(key, []).append({"job": job, "_boards": {job["source"]},
+                                                  "_country": country, "_city": city})
+            kept.append(job)
+            continue
+        first["_boards"].add(job["source"])
+        first["_country"], first["_city"] = first["_country"] or country, first["_city"] or city
+        first = first["job"]
+        first["also_on"].append({"source": job["source"], "url": job["url"]})
+        if job["breakdown"].get("blocked") and not first["breakdown"].get("blocked"):
+            first["breakdown"]["blocked"] = job["breakdown"]["blocked"]
+    return kept
 
 
 def clean(value) -> str:
@@ -178,9 +264,9 @@ def build_profile_fingerprint(profile: dict) -> dict:
 
     # Seniority level from titles
     seniority_keywords = []
-    all_titles_lower = " ".join(titles).lower()
-    for level in ["senior", "lead", "principal", "staff", "director", "manager", "head"]:
-        if level in all_titles_lower:
+    all_titles = fold(" ".join(titles))  # Portuguese titles too: "Analista Sênior"
+    for level, pattern in _LEVELS.items():
+        if re.search(rf"\b(?:{pattern})\b", all_titles):
             seniority_keywords.append(level)
 
     # Domain/industry keywords from descriptions
@@ -278,11 +364,11 @@ def generate_search_queries(fp: dict) -> list:
 def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     """Score a job against the profile fingerprint. Returns (score, pct, breakdown)."""
     text = job_text.lower()
-    title = job_title.lower()
+    title = fold(english_title(job_title))  # accents folded on both sides of each comparison
     breakdown = {}
 
     # --- Skills match (0-20 pts) ---
-    matched_skills = [s for s in fp["skills"] if has_term(s, text) or has_term(s, title)]
+    matched_skills = [s for s in fp["skills"] if has_term(s, text) or has_term(fold(s), title)]
     skill_score = min(len(matched_skills) * 2, 20)
     breakdown["skills"] = matched_skills
 
@@ -295,7 +381,7 @@ def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     title_score = 0
     matched_title = ""
     for past_title in fp["titles"]:
-        past_words = [w for w in re.findall(r"[\w+#]+", past_title.lower()) if len(w) > 2]
+        past_words = [w for w in re.findall(r"[\w+#]+", fold(past_title)) if len(w) > 2]
         if not past_words:
             continue
         overlap = sum(1 for w in past_words if has_term(w, title))

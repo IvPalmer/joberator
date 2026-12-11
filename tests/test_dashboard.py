@@ -85,8 +85,9 @@ def test_search():
 
     def scrape_jobs(**kw):
         calls.append(kw)
-        if "linkedin" not in kw["site_name"]:
-            return pd.DataFrame()
+        if "linkedin" not in kw["site_name"]:  # the Acme posting again, on another board
+            return pd.DataFrame([{"site": "indeed", "title": "Data  Engineer", "company": "ACME",
+                                  "job_url": "https://i.com/br", "description": ""}])
         nan = float("nan")
         return pd.DataFrame([
             {"site": "linkedin", "title": "Data Engineer", "company": nan, "job_url": "https://e.com/us",
@@ -102,7 +103,8 @@ def test_search():
 
     real = {m: sys.modules.get(m) for m in ("jobspy", "brazil_scrapers")}
     sys.modules["jobspy"] = types.SimpleNamespace(scrape_jobs=scrape_jobs)
-    sys.modules["brazil_scrapers"] = types.SimpleNamespace(search_gupy=down, search_vagas=lambda *a, **k: [])
+    sys.modules["brazil_scrapers"] = types.SimpleNamespace(search_gupy=down, search_vagas=lambda *a, **k: [],
+                                                         portuguese_queries=lambda q: [q])
     try:
         assert "error" in kanban.run_search({})
         with open(kanban.PROFILE_PATH, "w") as f:
@@ -112,11 +114,14 @@ def test_search():
         urls = [j["url"] for j in out["jobs"]]
         assert urls == ["https://e.com/br", "https://e.com/us"], urls  # blocked last, known-low dropped
         assert out["jobs"][0]["salary"] == "BRL 5,000+ / monthly"
+        assert out["jobs"][0]["also_on"] == [{"source": "indeed", "url": "https://i.com/br"}]
         assert out["jobs"][1]["company"] == "" and out["jobs"][1]["breakdown"]["blocked"]
         assert calls[0]["location"] == "Brazil" and calls[1]["country_indeed"] == "Brazil"
         chips = {q["query"]: q for q in out["queries"]}
         assert chips["data engineer (gupy)"]["error"] == "404 Not Found"
-        assert chips["data engineer remote (indeed)"]["count"] == 0
+        assert chips["data engineer remote (indeed)"]["count"] == 1
+        out = kanban.run_search({"search_term": "x", "sites": "linkedin,google"})
+        assert out["queries"][0]["query"] == "google (no longer searched)"
         calls.clear()
         kanban.run_search({"search_term": "x", "country": "worldwide"})
         assert [c["site_name"] for c in calls] == [["linkedin"]] and "location" not in calls[0]

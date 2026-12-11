@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from mcp.server.fastmcp import FastMCP
 import pandas as pd
 from jobspy import scrape_jobs
@@ -30,6 +30,7 @@ from matching import (
     below_min_salary,
     clean,
     format_salary,
+    merge_duplicates as _merge_duplicates,
 )
 
 mcp = FastMCP("joberator-jobs")
@@ -72,6 +73,34 @@ def init_db():
 init_db()
 
 
+JOBSPY_SITES = ("linkedin", "indeed")
+
+
+def _split_sites(sites):
+    """The jobspy boards asked for, whether Gupy is, and the names this server skips."""
+    names = [s.strip().lower() for s in sites.split(",") if s.strip()]
+    return ([s for s in names if s in JOBSPY_SITES], "gupy" in names,
+            [s for s in names if s not in JOBSPY_SITES and s != "gupy"])
+
+
+def _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, notes):
+    """Gupy results for the queries and their Portuguese forms; notes get one line per query."""
+    from brazil_scrapers import portuguese_queries, search_gupy
+    oldest = (datetime.now() - timedelta(hours=hours_old)).strftime("%Y-%m-%d") if hours_old > 0 else ""
+    frames = []
+    for q in dict.fromkeys(v for query in queries for v in portuguese_queries(query)):
+        try:
+            jobs = [j for j in search_gupy(q, results_wanted, is_remote, location, job_type)
+                    if not j["date_posted"] or j["date_posted"] >= oldest]
+        except Exception as e:
+            notes.append(f"{q} (gupy failed: {e})")
+            continue
+        notes.append(f"{q} (gupy {len(jobs)})")
+        if jobs:
+            frames.append(pd.DataFrame(jobs))
+    return frames
+
+
 @mcp.tool()
 def search_jobs(
     search_term: str,
@@ -96,17 +125,17 @@ def search_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin,indeed. glassdoor, zip_recruiter and google
-            are accepted but block this search and usually return nothing
+        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil). Glassdoor,
+            ZipRecruiter and Google block this search, so they are skipped
         country: Country for Indeed search (default USA)
         linkedin_fetch_description: Fetch full job descriptions from LinkedIn (slower but more detail)
         distance: Distance in miles from location (default 50)
     """
-    site_list = [s.strip() for s in sites.split(",") if s.strip()]
+    site_list, use_gupy, skipped = _split_sites(sites)
 
-    # Split: LinkedIn has native remote filter; Indeed/Google need "remote" in query text
-    native_remote = {"linkedin", "zip_recruiter"}
-    text_remote = {"indeed", "google", "glassdoor"}
+    # Split: LinkedIn has native remote filter; Indeed needs "remote" in query text
+    native_remote = {"linkedin"}
+    text_remote = {"indeed"}
 
     all_frames = []
     if is_remote:
@@ -119,7 +148,7 @@ def search_jobs(
             rq = search_term + " remote" if "remote" not in search_term.lower() else search_term
             groups.append((text, rq))
     else:
-        groups = [(site_list, search_term)]
+        groups = [(site_list, search_term)] if site_list else []
 
     for sites_grp, query in groups:
         kwargs = {
@@ -145,8 +174,12 @@ def search_jobs(
         except Exception as e:
             continue
 
+    notes = [f"{s} skipped: it blocks this search" for s in skipped]
+    if use_gupy:
+        all_frames += _gupy_frames([search_term], results_wanted, is_remote, location, hours_old, job_type, notes)
+
     if not all_frames:
-        return "No jobs found matching your criteria."
+        return "No jobs found matching your criteria." + (f" ({'; '.join(notes)})" if notes else "")
 
     jobs = pd.concat(all_frames, ignore_index=True)
     if "job_url" in jobs.columns:
@@ -160,12 +193,17 @@ def search_jobs(
         jobs = jobs[[not below_min_salary(job, min_salary) for _, job in jobs.iterrows()]]
 
     # Sort by date posted (newest first)
-    if "date_posted" in jobs.columns:
+    if "date_posted" in jobs.columns:  # jobspy gives dates, Gupy gives text
+        jobs["date_posted"] = jobs["date_posted"].map(clean)
         jobs = jobs.sort_values("date_posted", ascending=False)
 
     # Format output as markdown
     output_lines = [f"# Job Search Results: {search_term}"]
-    output_lines.append(f"*{len(jobs)} jobs found across {', '.join(site_list)}*\n")
+    boards = site_list + (["gupy"] if use_gupy else [])
+    output_lines.append(f"*{len(jobs)} jobs found across {', '.join(boards)}*")
+    if notes:
+        output_lines.append(f"*{'; '.join(notes)}*")
+    output_lines.append("")
 
     for i, (_, job) in enumerate(jobs.iterrows(), 1):
         title = clean(job.get("title")) or "Unknown"
@@ -884,8 +922,8 @@ def match_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin,indeed. glassdoor, zip_recruiter and google
-            are accepted but block this search and usually return nothing
+        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil). Glassdoor,
+            ZipRecruiter and Google block this search, so they are skipped
         country: Country for Indeed search (default USA)
         distance: Distance in miles from location (default 50)
     """
@@ -907,13 +945,13 @@ def match_jobs(
     else:
         queries = _generate_search_queries(fp)
 
-    site_list = [s.strip() for s in sites.split(",") if s.strip()]
+    site_list, use_gupy, skipped = _split_sites(sites)
 
     # Run searches for each query, splitting sites for proper remote handling
-    native_remote = {"linkedin", "zip_recruiter"}
-    text_remote = {"indeed", "google", "glassdoor"}
+    native_remote = {"linkedin"}
+    text_remote = {"indeed"}
     all_jobs = []
-    queries_used = []
+    queries_used = [f"{s} skipped: it blocks this search" for s in skipped]
     for query in queries:
         if is_remote:
             groups = []
@@ -925,7 +963,7 @@ def match_jobs(
                 rq = query + " remote" if "remote" not in query.lower() else query
                 groups.append((text, rq))
         else:
-            groups = [(site_list, query)]
+            groups = [(site_list, query)] if site_list else []
 
         for sites_grp, search_query in groups:
             kwargs = {
@@ -953,8 +991,11 @@ def match_jobs(
             except Exception:
                 continue
 
+    if use_gupy:
+        all_jobs += _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, queries_used)
+
     if not all_jobs:
-        return f"No jobs found. Tried queries: {', '.join(queries)}"
+        return f"No jobs found. Tried: {' | '.join(queries_used) or ', '.join(queries)}"
 
     # Combine and deduplicate by job URL
     jobs = pd.concat(all_jobs, ignore_index=True)
@@ -971,9 +1012,14 @@ def match_jobs(
         desc = clean(job.get("description"))
         title = clean(job.get("title"))
         total, pct, breakdown = _score_job(desc, title, fp)
-        scored_jobs.append((total, pct, breakdown, job))
+        scored_jobs.append({"title": title, "company": clean(job.get("company")), "source": clean(job.get("site")),
+                            "location": clean(job.get("location")),
+                            "url": clean(job.get("job_url")), "score": total, "breakdown": breakdown, "row": (total, pct, breakdown, job)})
 
-    # Sort by score descending
+    # The same posting on two boards shows once
+    merged = _merge_duplicates(scored_jobs)
+    also_on = {id(j["row"][3]): j["also_on"] for j in merged}
+    scored_jobs = [j["row"] for j in merged]
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x[2], x[0]), reverse=True)
 
@@ -1030,6 +1076,8 @@ def match_jobs(
             output_lines.append(f"**Posted:** {posted}")
         if url:
             output_lines.append(f"**URL:** {url}")
+        for other in also_on[id(job)]:
+            output_lines.append(f"**Also on {other['source']}:** {other['url']}")
         output_lines.append("")
 
     return "\n".join(output_lines)

@@ -8,8 +8,50 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mcp"))
 
 from brazil_scrapers import _matches_query, _parse_br_date
+from brazil_scrapers import portuguese_queries
 from matching import (annual_usd, below_min_salary, build_profile_fingerprint, clean, format_salary,
-                      score_job, work_auth_blocker)
+                      merge_duplicates, score_job, work_auth_blocker)
+
+
+def test_portuguese_titles_score_like_english():
+    f = fp(location="Brazil", positions=[pos("2020-01", None, "Senior Data Engineer")])
+    en = score_job("", "Senior Data Engineer", f)[2]
+    pt = score_job("", "Engenheiro(a) de Dados Sênior", f)[2]
+    assert pt["title_match"] == en["title_match"] == "Senior Data Engineer", pt
+    assert pt["seniority"] == "senior"
+    f = fp(location="Brazil", skills=["Análise de Dados"], positions=[pos("2020-01", None, "Analista de Dados Sênior")])
+    score, _, bd = score_job("", "Analista de Dados Sênior", f)
+    assert bd["title_match"] and bd["seniority"] == "senior" and score == 15 + 10, (score, bd)
+    assert score_job("", "Especialista em Análise de Dados", f)[2]["skills"] == ["análise de dados"]
+    assert portuguese_queries("Senior Data Engineer") == ["Senior Data Engineer", "engenheiro de dados"]
+
+
+def test_merge_duplicates():
+    def job(url, source, score, title="Data Engineer | PL", company="Air Company", blocked=""):
+        return {"title": title, "company": company, "source": source, "url": url, "score": score,
+                "breakdown": {"blocked": blocked} if blocked else {}}
+    kept = merge_duplicates([
+        job("a", "indeed", 30, company="AIR COMPANY", blocked="US citizens only"), job("b", "gupy", 33),
+        job("c", "linkedin", 9, company=""), job("d", "indeed", 9, company=""),  # no company: cannot tell
+        job("e", "gupy", 20, title="C++ Developer"), job("f", "indeed", 20, title="C# Developer"),
+        job("g", "gupy", 10, title="QA"), job("h", "gupy", 10, title="QA")])  # one board, two vacancies
+    assert sorted(j["url"] for j in kept) == ["b", "c", "d", "e", "f", "g", "h"], kept
+    assert kept[0]["also_on"] == [{"source": "indeed", "url": "a"}]
+    assert kept[0]["breakdown"]["blocked"] == "US citizens only"  # a restriction in any copy stays
+    # two vacancies, one per country, each on two boards: two postings, restriction on the US one only
+    jobs = [dict(job(u, src, sc), location=loc, breakdown={"blocked": "US only"} if loc == "Austin, TX, USA" else {})
+            for u, src, sc, loc in [("1", "linkedin", 90, "Brazil"), ("2", "linkedin", 80, "Austin, TX, USA"),
+                                    ("3", "indeed", 70, "São Paulo, Brasil"), ("4", "indeed", 60, "United States")]]
+    kept = merge_duplicates(jobs)
+    assert [(j["url"], [o["url"] for o in j["also_on"]], bool(j["breakdown"])) for j in kept] == [
+        ("1", ["3"], False), ("2", ["4"], True)], kept
+    # Gupy omits the country; another city is another vacancy; remote copies still merge
+    jobs = [dict(job(u, src, sc), location=loc) for u, src, sc, loc in [
+        ("5", "gupy", 80, "São Paulo / SP / Remote"), ("6", "linkedin", 70, "Austin, TX, USA"),
+        ("7", "indeed", 60, "Rio de Janeiro, Brazil"), ("8", "indeed", 50, "Remote")]]
+    assert [(j["url"], [o["url"] for o in j["also_on"]]) for j in merge_duplicates(jobs)] == [
+        ("5", ["8"]), ("6", []), ("7", [])]
+    assert score_job("", "Data Engineer (Remote)", fp(skills=["数据分析"]))[2]["skills"] == []
 
 
 def fp(**profile):
@@ -106,6 +148,20 @@ def test_vagas_remote_is_filtered_before_the_limit():
         assert [j["job_url"][-2:] for j in br.search_vagas("engenheiro de dados", 1, is_remote=True)] == ["v2"]
     finally:
         br.requests, br._enrich_vagas_detail = real
+
+
+def test_gupy_job_type():
+    import brazil_scrapers as br
+    items = [{"name": "Estágio", "type": "vacancy_type_internship", "jobUrl": "https://x.gupy.io/1"},
+             {"name": "Dados", "type": "vacancy_type_effective", "jobUrl": "https://x.gupy.io/2"}]
+    real = br.requests
+    br.requests = type("R", (), {"get": staticmethod(lambda *a, **k: type("P", (), {
+        "json": lambda self: {"data": items, "pagination": {"total": 2}}, "raise_for_status": lambda self: None})())})
+    try:
+        assert [j["title"] for j in br.search_gupy("x", 5, job_type="fulltime")] == ["Dados"]
+        assert len(br.search_gupy("x", 5)) == 2
+    finally:
+        br.requests = real
 
 
 if __name__ == "__main__":
