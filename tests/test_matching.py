@@ -45,6 +45,12 @@ def test_merge_duplicates():
     kept = merge_duplicates(jobs)
     assert [(j["url"], [o["url"] for o in j["also_on"]], bool(j["breakdown"])) for j in kept] == [
         ("1", ["3"], False), ("2", ["4"], True)], kept
+    # Gupy omits the country; another city is another vacancy; remote copies still merge
+    jobs = [dict(job(u, src, sc), location=loc) for u, src, sc, loc in [
+        ("5", "gupy", 80, "São Paulo / SP / Remote"), ("6", "linkedin", 70, "Austin, TX, USA"),
+        ("7", "indeed", 60, "Rio de Janeiro, Brazil"), ("8", "indeed", 50, "Remote")]]
+    assert [(j["url"], [o["url"] for o in j["also_on"]]) for j in merge_duplicates(jobs)] == [
+        ("5", ["8"]), ("6", []), ("7", [])]
     assert score_job("", "Data Engineer (Remote)", fp(skills=["数据分析"]))[2]["skills"] == []
 
 
