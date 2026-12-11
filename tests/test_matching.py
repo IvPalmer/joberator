@@ -8,8 +8,28 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mcp"))
 
 from brazil_scrapers import _matches_query, _parse_br_date
+from brazil_scrapers import portuguese_queries
 from matching import (annual_usd, below_min_salary, build_profile_fingerprint, clean, format_salary,
-                      score_job, work_auth_blocker)
+                      merge_duplicates, score_job, work_auth_blocker)
+
+
+def test_portuguese_titles_score_like_english():
+    f = fp(location="Brazil", positions=[pos("2020-01", None, "Senior Data Engineer")])
+    en = score_job("", "Senior Data Engineer", f)[2]
+    pt = score_job("", "Engenheiro(a) de Dados Sênior", f)[2]
+    assert pt["title_match"] == en["title_match"] == "Senior Data Engineer", pt
+    assert pt["seniority"] == "senior"
+    assert portuguese_queries("Senior Data Engineer") == ["Senior Data Engineer", "engenheiro de dados"]
+
+
+def test_merge_duplicates():
+    jobs = [{"title": "Data Engineer | PL", "company": "AIR COMPANY", "source": "indeed", "url": "a", "score": 30},
+            {"title": "Data Engineer | PL", "company": "Air Company", "source": "gupy", "url": "b", "score": 33},
+            {"title": "Data Engineer", "company": "", "source": "linkedin", "url": "c", "score": 9},
+            {"title": "Data Engineer", "company": "", "source": "indeed", "url": "d", "score": 9}]
+    kept = merge_duplicates(jobs)
+    assert [j["url"] for j in kept] == ["b", "c", "d"]  # no company: cannot tell, keep both
+    assert kept[0]["also_on"] == [{"source": "indeed", "url": "a"}]
 
 
 def fp(**profile):

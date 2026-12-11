@@ -4,6 +4,7 @@ No external dependencies — importable from both MCP server and dashboard.
 """
 
 import re
+import unicodedata
 from datetime import datetime
 
 
@@ -11,6 +12,56 @@ def has_term(term: str, text: str) -> bool:
     """Whole-word match (plural allowed), so "go" is not in "ongoing" nor "sql" in "nosql"."""
     plural = "s?" if len(term) > 3 else ""
     return re.search(rf"(?<![\w+#&]){re.escape(term)}{plural}(?![\w+#&])", text) is not None
+
+
+def fold(text: str) -> str:
+    """Lower case without accents: "Sênior" and "senior" compare equal."""
+    return unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+
+
+# Portuguese title words and their English equivalents, so "Engenheiro de Dados"
+# earns the title points of "Data Engineer". Keys are folded.
+_TITLE_EN = {
+    "engenheiro": "engineer", "engenheira": "engineer", "engenharia": "engineering",
+    "dados": "data", "analista": "analyst", "analise": "analytics",
+    "desenvolvedor": "developer", "desenvolvedora": "developer", "cientista": "scientist",
+    "arquiteto": "architect", "arquiteta": "architect", "gerente": "manager",
+    "produto": "product", "projetos": "project", "negocios": "business",
+    "inteligencia": "intelligence", "lider": "lead", "especialista": "specialist",
+    "coordenador": "coordinator", "coordenadora": "coordinator", "plataforma": "platform",
+}
+
+
+def english_title(title: str) -> str:
+    """The title with English equivalents of its Portuguese words appended."""
+    words = re.findall(r"\w+", fold(title))
+    extra = [_TITLE_EN[w] for w in words if w in _TITLE_EN]
+    return f"{title} {' '.join(extra)}" if extra else title
+
+
+def job_key(title: str, company: str) -> tuple:
+    """Identity of a posting across boards: same company and title, ignoring case and punctuation."""
+    def norm(text):
+        return " ".join(re.findall(r"\w+", fold(clean(text))))
+    return norm(company), norm(title)
+
+
+def merge_duplicates(jobs: list) -> list:
+    """Keep the best-scored copy of each posting; the others become its "also_on" links.
+
+    jobs: dicts with title, company, source, url and score. Jobs without a company are kept as is.
+    """
+    kept, by_key = [], {}
+    for job in sorted(jobs, key=lambda j: j["score"], reverse=True):
+        key = job_key(job["title"], job["company"])
+        first = by_key.get(key) if key[0] else None
+        if first is None:
+            job.setdefault("also_on", [])
+            by_key[key] = job
+            kept.append(job)
+        elif job["url"] != first["url"]:
+            first["also_on"].append({"source": job["source"], "url": job["url"]})
+    return kept
 
 
 def clean(value) -> str:
@@ -278,7 +329,7 @@ def generate_search_queries(fp: dict) -> list:
 def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     """Score a job against the profile fingerprint. Returns (score, pct, breakdown)."""
     text = job_text.lower()
-    title = job_title.lower()
+    title = fold(english_title(job_title))
     breakdown = {}
 
     # --- Skills match (0-20 pts) ---

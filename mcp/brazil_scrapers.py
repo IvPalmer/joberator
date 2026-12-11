@@ -19,6 +19,36 @@ GUPY_API = "https://portal.gupy.io/api/job-search/jobs"
 VAGAS_BASE = "https://www.vagas.com.br"
 
 
+# Portuguese equivalents of common English titles, for the Brazilian boards
+_TITLE_PT = {
+    "analytics engineer": "engenheiro de dados",
+    "data engineer": "engenheiro de dados",
+    "data analyst": "analista de dados",
+    "data analytics": "analista de dados",
+    "data scientist": "cientista de dados",
+    "business intelligence analyst": "analista BI",
+    "software engineer": "engenheiro de software",
+    "full stack developer": "desenvolvedor full stack",
+    "frontend developer": "desenvolvedor frontend",
+    "backend developer": "desenvolvedor backend",
+    "web developer": "desenvolvedor web",
+    "product manager": "gerente de produto",
+    "project manager": "gerente de projetos",
+    "devops engineer": "engenheiro devops",
+    "qa engineer": "analista de qualidade",
+}
+
+
+def portuguese_queries(query):
+    """The query and, when it names a known English title, its Portuguese form."""
+    variants = [query]
+    for en, pt in _TITLE_PT.items():
+        if en in query.lower():
+            variants.append(pt)
+            break
+    return list(dict.fromkeys(variants))
+
+
 def search_gupy(query, results_wanted=15, is_remote=False, location=""):
     """Search Gupy's public job search. Returns list of job dicts; raises if it fails."""
     jobs = []
