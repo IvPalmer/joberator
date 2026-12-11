@@ -50,7 +50,7 @@ def test_seniority_comes_from_the_advertised_role():
 def test_work_auth_blocker():
     blocked = ["Must be authorized to work in the United States.", "US citizens only", "Remote (US only)",
                "You must reside in the U.S. to apply",
-               "Candidates must be US citizens.",
+               "Candidates must be US citizens.", "U.S. Residents Only", "Candidates must be U.S. CITIZENS.",
                "Must be authorized to work in the U.S. We are a global company.",
                "We do not offer visa sponsorship, candidates must be authorized to work in the United States.",
                "We do not sponsor visas and you must be authorized to work in the US.", "Candidates must reside in the US. We work worldwide."]

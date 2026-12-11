@@ -125,6 +125,43 @@ def test_search():
             sys.modules.pop(name) if module is None else sys.modules.update({name: module})
 
 
+def test_scheduler_saves_matches_and_records_the_run():
+    import time
+    for job in kanban.get_jobs():
+        kanban.delete_job(job["id"])
+    # saved before schedules had ids
+    kanban.save_config({**kanban.load_config(), "cron_jobs": [
+        {"name": "on", "enabled": True, "min_score": 50, "schedule": "daily", "last_run": None, "search_params": {}},
+        {"name": "off", "enabled": False, "search_params": {}}]})
+
+    def found(params):
+        job = {"title": "T", "company": "C", "location": "", "salary": "", "source": "x", "description": ""}
+        return {"jobs": [{**job, "url": "a", "score": 80, "breakdown": {}},
+                         {**job, "url": "b", "score": 80, "breakdown": {"blocked": "US only"}},
+                         {**job, "url": "c", "score": 10, "breakdown": {}}]}
+
+    class Stop(BaseException):
+        pass
+
+    ticks = iter([None, None])
+
+    def sleep(_):
+        if next(ticks, Stop) is Stop:
+            raise Stop
+
+    real = time.sleep, kanban.run_search
+    time.sleep, kanban.run_search = sleep, found
+    try:
+        kanban.run_cron_scheduler()
+    except Stop:
+        pass
+    finally:
+        time.sleep, kanban.run_search = real
+    assert [j["url"] for j in kanban.get_jobs()] == ["a"]
+    on, off = kanban.load_config()["cron_jobs"]
+    assert on["last_run"] and not off.get("last_run") and on["id"] != off["id"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
