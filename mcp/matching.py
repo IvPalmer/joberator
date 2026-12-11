@@ -66,14 +66,14 @@ _US_ONLY = re.compile(
     rf"|(?i:must be (?:an? )?){_US}(?i: citizens?)"
     rf"|{_US}(?i: (?:citizens?(?:hip)? (?:only|(?:is )?required)|residents? only|only))"
 )
-_NOT_REQUIRED = re.compile(r"\b(?:not|n't|no need|never|without)\b[^.;]*$", re.I)
+_NOT_REQUIRED = re.compile(r"(?:\bnot|n't|\bno need|\bwithout)\s+(?:(?!must|candidate|applicant)\w+\s+){0,4}$", re.I)
 _OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|worldwide|anywhere", re.I)
 
 
 def work_auth_blocker(text: str) -> str:
     """The sentence that limits a job to people in the US, or ""."""
-    # A period ends the sentence unless it belongs to "U.S."
-    for sentence in re.split(r"(?:(?<!U\.S)[.!?]|(?<=U\.S)\.(?=\s+[A-Z]))\s+|\n", text):
+    # "U.S." ends a sentence only before a capital letter
+    for sentence in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+|(?<=U\.S\.)\s+(?=[A-Z](?!itizen))|\n", text):
         hit = _US_ONLY.search(sentence)
         if hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence):
             return sentence.strip()[:200]

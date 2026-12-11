@@ -50,10 +50,14 @@ def test_seniority_comes_from_the_advertised_role():
 def test_work_auth_blocker():
     blocked = ["Must be authorized to work in the United States.", "US citizens only", "Remote (US only)",
                "You must reside in the U.S. to apply",
-               "Candidates must be US citizens.", "Candidates must reside in the US. We work worldwide."]
+               "Candidates must be US citizens.",
+               "Must be authorized to work in the U.S. We are a global company.",
+               "We do not offer visa sponsorship, candidates must be authorized to work in the United States.",
+               "We do not sponsor visas and you must be authorized to work in the US.", "Candidates must reside in the US. We work worldwide."]
     fine = ["Remote worldwide", "Join us only if you like data", "No visa sponsorship is provided",
             "Must be based in the US, Canada or Latin America", "Authorized to work in Brazil",
-            "You do not need to be authorized to work in the United States."]
+            "You do not need to be authorized to work in the United States.",
+            "You don't have to be authorized to work in the U.S. for this role."]
     for t in blocked:
         assert work_auth_blocker(t), t
     for t in fine:
