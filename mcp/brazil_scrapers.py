@@ -49,7 +49,19 @@ def portuguese_queries(query):
     return list(dict.fromkeys(variants))
 
 
-def search_gupy(query, results_wanted=15, is_remote=False, location=""):
+# Gupy vacancy types as jobspy job types; types missing here match no job_type filter
+_GUPY_TYPES = {
+    "vacancy_type_effective": "fulltime",
+    "vacancy_type_internship": "internship",
+    "vacancy_type_temporary": "contract",
+    "vacancy_legal_entity": "contract",
+    "vacancy_type_outsource": "contract",
+    "vacancy_type_autonomous": "contract",
+    "vacancy_type_freelancer": "contract",
+}
+
+
+def search_gupy(query, results_wanted=15, is_remote=False, location="", job_type=""):
     """Search Gupy's public job search. Returns list of job dicts; raises if it fails."""
     jobs = []
     offset = 0
@@ -80,6 +92,9 @@ def search_gupy(query, results_wanted=15, is_remote=False, location=""):
             desc_text = _html_to_text(desc_html)
 
             job_url = item.get("jobUrl", "")
+            kind = _GUPY_TYPES.get(item.get("type", ""), "")
+            if job_type and kind != job_type:
+                continue
 
             # Skip inactive listings with broken URLs
             if "&" in job_url.split("?")[0] or "inactive.gupy.io" in job_url:
@@ -97,6 +112,7 @@ def search_gupy(query, results_wanted=15, is_remote=False, location=""):
                 "description": desc_text[:3000],
                 "is_remote": workplace == "remote",
                 "workplace_type": workplace,
+                "job_type": kind,
             })
 
             if len(jobs) >= results_wanted:

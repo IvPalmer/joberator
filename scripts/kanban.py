@@ -218,7 +218,8 @@ def run_search(params):
                 try:
                     if br_site == "gupy":
                         br_jobs = search_gupy(br_q, results_wanted=results_wanted,
-                                              is_remote=is_remote, location=params.get("location", ""))
+                                              is_remote=is_remote, location=params.get("location", ""),
+                                              job_type=params.get("job_type", ""))
                     elif br_site == "vagas":
                         br_jobs = search_vagas(br_q, results_wanted=results_wanted,
                                                is_remote=is_remote)

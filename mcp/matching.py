@@ -41,26 +41,31 @@ def english_title(title: str) -> str:
 
 def job_key(title: str, company: str) -> tuple:
     """Identity of a posting across boards: same company and title, ignoring case and punctuation."""
-    def norm(text):
-        return " ".join(re.findall(r"\w+", fold(clean(text))))
+    def norm(text):  # keeps + and #: "C++ Developer" is not "C# Developer"
+        return " ".join(re.findall(r"[\w+#]+", fold(clean(text))))
     return norm(company), norm(title)
 
 
 def merge_duplicates(jobs: list) -> list:
     """Keep the best-scored copy of each posting; the others become its "also_on" links.
 
-    jobs: dicts with title, company, source, url and score. Jobs without a company are kept as is.
+    jobs: dicts with title, company, source, url, score and breakdown. Only copies on different
+    boards merge: one board listing the same title twice means two vacancies. Jobs without a
+    company are kept as is. A US-only restriction found in any copy stays on the kept one.
     """
     kept, by_key = [], {}
     for job in sorted(jobs, key=lambda j: j["score"], reverse=True):
         key = job_key(job["title"], job["company"])
         first = by_key.get(key) if key[0] else None
-        if first is None:
+        boards = {first["source"], *(o["source"] for o in first["also_on"])} if first else set()
+        if first is None or job["source"] in boards:
             job.setdefault("also_on", [])
-            by_key[key] = job
+            by_key.setdefault(key, job)
             kept.append(job)
-        elif job["url"] != first["url"]:
-            first["also_on"].append({"source": job["source"], "url": job["url"]})
+            continue
+        first["also_on"].append({"source": job["source"], "url": job["url"]})
+        if job["breakdown"].get("blocked") and not first["breakdown"].get("blocked"):
+            first["breakdown"]["blocked"] = job["breakdown"]["blocked"]
     return kept
 
 
@@ -229,9 +234,9 @@ def build_profile_fingerprint(profile: dict) -> dict:
 
     # Seniority level from titles
     seniority_keywords = []
-    all_titles_lower = " ".join(titles).lower()
-    for level in ["senior", "lead", "principal", "staff", "director", "manager", "head"]:
-        if level in all_titles_lower:
+    all_titles = fold(" ".join(titles))  # Portuguese titles too: "Analista Sênior"
+    for level, pattern in _LEVELS.items():
+        if re.search(rf"\b(?:{pattern})\b", all_titles):
             seniority_keywords.append(level)
 
     # Domain/industry keywords from descriptions
@@ -329,11 +334,11 @@ def generate_search_queries(fp: dict) -> list:
 def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     """Score a job against the profile fingerprint. Returns (score, pct, breakdown)."""
     text = job_text.lower()
-    title = fold(english_title(job_title))
+    title = fold(english_title(job_title))  # accents folded on both sides of each comparison
     breakdown = {}
 
     # --- Skills match (0-20 pts) ---
-    matched_skills = [s for s in fp["skills"] if has_term(s, text) or has_term(s, title)]
+    matched_skills = [s for s in fp["skills"] if has_term(s, text) or has_term(fold(s), title)]
     skill_score = min(len(matched_skills) * 2, 20)
     breakdown["skills"] = matched_skills
 
@@ -346,7 +351,7 @@ def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     title_score = 0
     matched_title = ""
     for past_title in fp["titles"]:
-        past_words = [w for w in re.findall(r"[\w+#]+", past_title.lower()) if len(w) > 2]
+        past_words = [w for w in re.findall(r"[\w+#]+", fold(past_title)) if len(w) > 2]
         if not past_words:
             continue
         overlap = sum(1 for w in past_words if has_term(w, title))

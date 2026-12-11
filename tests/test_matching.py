@@ -19,17 +19,25 @@ def test_portuguese_titles_score_like_english():
     pt = score_job("", "Engenheiro(a) de Dados Sênior", f)[2]
     assert pt["title_match"] == en["title_match"] == "Senior Data Engineer", pt
     assert pt["seniority"] == "senior"
+    f = fp(location="Brazil", skills=["Análise de Dados"], positions=[pos("2020-01", None, "Analista de Dados Sênior")])
+    score, _, bd = score_job("", "Analista de Dados Sênior", f)
+    assert bd["title_match"] and bd["seniority"] == "senior" and score == 15 + 10, (score, bd)
+    assert score_job("", "Especialista em Análise de Dados", f)[2]["skills"] == ["análise de dados"]
     assert portuguese_queries("Senior Data Engineer") == ["Senior Data Engineer", "engenheiro de dados"]
 
 
 def test_merge_duplicates():
-    jobs = [{"title": "Data Engineer | PL", "company": "AIR COMPANY", "source": "indeed", "url": "a", "score": 30},
-            {"title": "Data Engineer | PL", "company": "Air Company", "source": "gupy", "url": "b", "score": 33},
-            {"title": "Data Engineer", "company": "", "source": "linkedin", "url": "c", "score": 9},
-            {"title": "Data Engineer", "company": "", "source": "indeed", "url": "d", "score": 9}]
-    kept = merge_duplicates(jobs)
-    assert [j["url"] for j in kept] == ["b", "c", "d"]  # no company: cannot tell, keep both
+    def job(url, source, score, title="Data Engineer | PL", company="Air Company", blocked=""):
+        return {"title": title, "company": company, "source": source, "url": url, "score": score,
+                "breakdown": {"blocked": blocked} if blocked else {}}
+    kept = merge_duplicates([
+        job("a", "indeed", 30, company="AIR COMPANY", blocked="US citizens only"), job("b", "gupy", 33),
+        job("c", "linkedin", 9, company=""), job("d", "indeed", 9, company=""),  # no company: cannot tell
+        job("e", "gupy", 20, title="C++ Developer"), job("f", "indeed", 20, title="C# Developer"),
+        job("g", "gupy", 10, title="QA"), job("h", "gupy", 10, title="QA")])  # one board, two vacancies
+    assert sorted(j["url"] for j in kept) == ["b", "c", "d", "e", "f", "g", "h"], kept
     assert kept[0]["also_on"] == [{"source": "indeed", "url": "a"}]
+    assert kept[0]["breakdown"]["blocked"] == "US citizens only"  # a restriction in any copy stays
 
 
 def fp(**profile):
@@ -126,6 +134,20 @@ def test_vagas_remote_is_filtered_before_the_limit():
         assert [j["job_url"][-2:] for j in br.search_vagas("engenheiro de dados", 1, is_remote=True)] == ["v2"]
     finally:
         br.requests, br._enrich_vagas_detail = real
+
+
+def test_gupy_job_type():
+    import brazil_scrapers as br
+    items = [{"name": "Estágio", "type": "vacancy_type_internship", "jobUrl": "https://x.gupy.io/1"},
+             {"name": "Dados", "type": "vacancy_type_effective", "jobUrl": "https://x.gupy.io/2"}]
+    real = br.requests
+    br.requests = type("R", (), {"get": staticmethod(lambda *a, **k: type("P", (), {
+        "json": lambda self: {"data": items, "pagination": {"total": 2}}, "raise_for_status": lambda self: None})())})
+    try:
+        assert [j["title"] for j in br.search_gupy("x", 5, job_type="fulltime")] == ["Dados"]
+        assert len(br.search_gupy("x", 5)) == 2
+    finally:
+        br.requests = real
 
 
 if __name__ == "__main__":

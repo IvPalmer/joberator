@@ -1,5 +1,5 @@
 python-jobspy>=1.1.75
-mcp[cli]>=1.0.0
+mcp[cli]>=1.0.0,<2  # 2.x renamed FastMCP
 requests
 beautifulsoup4>=4.12.0
 pycryptodome>=3.20.0
