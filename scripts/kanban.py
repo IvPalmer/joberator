@@ -12,8 +12,9 @@ import sys
 import sqlite3
 import subprocess
 import threading
+import uuid
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -99,7 +100,7 @@ DEFAULT_CONFIG = {
         "hours_old": 4320,
         "job_type": "",
         "min_salary": 0,
-        "sites": "linkedin,indeed,google,gupy,vagas",
+        "sites": "linkedin,indeed,gupy",
         "country": "Brazil",
         "distance": 50,
     },
@@ -125,8 +126,39 @@ def load_config():
 
 def save_config(cfg):
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, "w") as f:
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# The page and the scheduler both write the config.
+_config_lock = threading.Lock()
+
+
+def add_cron_ids(cfg):
+    for cron in cfg["cron_jobs"]:
+        cron.setdefault("id", uuid.uuid4().hex)
+    return cfg
+
+
+def save_config_from_page(cfg):
+    """Save the page's config, keeping run times the scheduler recorded since it loaded."""
+    with _config_lock:
+        ran = {c.get("id"): c.get("last_run") for c in load_config()["cron_jobs"]}
+        for cron in add_cron_ids(cfg)["cron_jobs"]:
+            cron["last_run"] = max(cron.get("last_run") or "", ran.get(cron["id"]) or "") or None
+        save_config(cfg)
+
+
+def mark_cron_run(cron_id, when):
+    """Record a run on the current config, not on the copy loaded before the search."""
+    with _config_lock:
+        cfg = load_config()
+        for cron in cfg["cron_jobs"]:
+            if cron.get("id") == cron_id:
+                cron["last_run"] = when
+        save_config(cfg)
 
 
 def get_jobs():
@@ -139,10 +171,12 @@ def get_jobs():
 
 
 def delete_job(job_id):
+    """Delete a job, returning False if it does not exist."""
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    found = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,)).rowcount > 0
     conn.commit()
     conn.close()
+    return found
 
 
 def save_job(title, company, location, url, salary, source, description):
@@ -165,23 +199,22 @@ def save_job(title, company, location, url, salary, source, description):
 
 
 def update_job(job_id, fields):
-    """Update multiple fields on a job (status, notes)."""
+    """Update status and/or notes. Returns False if the job does not exist.
+
+    Raises ValueError when there is nothing valid to update.
+    """
+    updates = {k: v for k, v in fields.items() if k in ("status", "notes")}
+    if not updates or updates.get("status", "interested") not in VALID_STATUSES:
+        raise ValueError("invalid status or nothing to update")
     conn = sqlite3.connect(DB_PATH)
-    allowed = {"status", "notes"}
-    updates = {k: v for k, v in fields.items() if k in allowed}
-    if "status" in updates and updates["status"] not in VALID_STATUSES:
-        conn.close()
-        return False
-    if updates:
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [job_id]
-        conn.execute(
-            f"UPDATE jobs SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            values,
-        )
-        conn.commit()
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    found = conn.execute(
+        f"UPDATE jobs SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        list(updates.values()) + [job_id],
+    ).rowcount > 0
+    conn.commit()
     conn.close()
-    return True
+    return found
 
 
 def get_profile():
@@ -194,13 +227,16 @@ def get_profile():
 def run_search(params):
     """Run a job search using jobspy + brazilian scrapers + scoring engine."""
     from jobspy import scrape_jobs
-    from matching import build_profile_fingerprint, generate_search_queries, score_job
-    from brazil_scrapers import search_gupy, search_vagas
+    from matching import (below_min_salary, build_profile_fingerprint, clean, format_salary,
+                          generate_search_queries, merge_duplicates, score_job)
+    from brazil_scrapers import portuguese_queries, search_gupy, search_vagas
 
     profile = get_profile()
     if not profile:
         return {"error": "No profile found. Sync your LinkedIn profile first."}
 
+    # Scheduled searches saved without a field use the dashboard's defaults.
+    params = {**load_config()["search_defaults"], **params}
     fp = build_profile_fingerprint(profile)
 
     search_term = params.get("search_term", "")
@@ -209,73 +245,49 @@ def run_search(params):
     else:
         queries = generate_search_queries(fp)
 
-    site_list = [s.strip() for s in params.get("sites", "linkedin,indeed,google,gupy,vagas").split(",") if s.strip()]
+    site_list = [s.strip() for s in (params["sites"] or "linkedin").split(",") if s.strip()]
 
-    is_remote = params.get("is_remote", False)
+    is_remote = params["is_remote"]
+    country = params["country"]
+    hours_old = int(params["hours_old"])
+    if country == "worldwide":  # Indeed and Vagas only search one country
+        site_list = [s for s in site_list if s not in ("indeed", "vagas")]
     results_wanted = int(params.get("results_wanted", 15))
 
     # Separate Brazilian scrapers from jobspy sites
     brazil_sites = {"gupy", "vagas"}
-    jobspy_sites = {"linkedin", "indeed", "google"}
+    jobspy_sites = {"linkedin", "indeed"}
     native_remote_sites = {"linkedin"}
-    text_remote_sites = {"indeed", "google"}
+    text_remote_sites = {"indeed"}
+    oldest = (datetime.now() - timedelta(hours=hours_old)).strftime("%Y-%m-%d") if hours_old > 0 else ""
 
+    queries_used = [{"query": f"{s} (no longer searched)", "count": 0, "error": "this board blocks the search"}
+                        for s in site_list if s not in brazil_sites | jobspy_sites]
     br_site_list = [s for s in site_list if s in brazil_sites]
     js_site_list = [s for s in site_list if s in jobspy_sites]
 
-    # Portuguese equivalents for common English job titles (for BR platforms)
-    _title_pt = {
-        "analytics engineer": "engenheiro de dados",
-        "data analytics engineer": "engenheiro de dados",
-        "data engineer": "engenheiro de dados",
-        "data analyst": "analista de dados",
-        "data analytics": "analista de dados",
-        "business intelligence": "business intelligence",
-        "business intelligence analyst": "analista BI",
-        "software engineer": "engenheiro de software",
-        "full stack developer": "desenvolvedor full stack",
-        "frontend developer": "desenvolvedor frontend",
-        "backend developer": "desenvolvedor backend",
-        "web developer": "desenvolvedor web",
-        "web designer": "web designer",
-        "product manager": "gerente de produto",
-        "project manager": "gerente de projetos",
-        "devops engineer": "engenheiro devops",
-        "machine learning": "machine learning",
-        "qa engineer": "analista de qualidade",
-    }
-
-    def _get_br_queries(q):
-        """Get Portuguese query variants for Brazilian platforms."""
-        ql = q.lower().strip()
-        variants = [q]  # always include original
-        for en, pt in _title_pt.items():
-            if en in ql:
-                variants.append(pt)
-                break
-        return list(dict.fromkeys(variants))  # dedupe preserving order
-
     all_jobs = []
-    queries_used = []
     for query in queries:
         # --- Brazilian scrapers (use PT variants) ---
-        br_queries = _get_br_queries(query) if br_site_list else []
+        br_queries = portuguese_queries(query) if br_site_list else []
         for br_site in br_site_list:
             for br_q in br_queries:
                 try:
                     if br_site == "gupy":
                         br_jobs = search_gupy(br_q, results_wanted=results_wanted,
-                                              is_remote=is_remote, location=params.get("location", ""))
+                                              is_remote=is_remote, location=params.get("location", ""),
+                                              job_type=params.get("job_type", ""))
                     elif br_site == "vagas":
                         br_jobs = search_vagas(br_q, results_wanted=results_wanted,
                                                is_remote=is_remote)
                     else:
                         continue
 
+                    br_jobs = [j for j in br_jobs if not j["date_posted"] or j["date_posted"] >= oldest]
                     if br_jobs:
                         import pandas as pd
                         all_jobs.append(pd.DataFrame(br_jobs))
-                        queries_used.append({"query": f"{br_q} ({br_site})", "count": len(br_jobs)})
+                    queries_used.append({"query": f"{br_q} ({br_site})", "count": len(br_jobs)})
                 except Exception as e:
                     queries_used.append({"query": f"{br_q} ({br_site})", "count": 0, "error": str(e)})
 
@@ -289,28 +301,24 @@ def run_search(params):
         search_groups = []
         if native_sites:
             search_groups.append((native_sites, query))
-        if text_sites and is_remote:
-            rq = query + " remote" if "remote" not in query.lower() else query
+        if text_sites:
+            rq = query + " remote" if is_remote and "remote" not in query.lower() else query
             search_groups.append((text_sites, rq))
-        elif text_sites:
-            search_groups.append((text_sites, query))
-
-        if not is_remote:
-            search_groups = [(js_site_list, query)]
 
         for sites_group, search_query in search_groups:
             kwargs = {
                 "site_name": sites_group,
                 "search_term": search_query,
                 "results_wanted": results_wanted,
-                "country_indeed": params.get("country", "USA"),
+                "country_indeed": "USA" if country == "worldwide" else country,
                 "linkedin_fetch_description": True,
             }
-            hours_old = int(params.get("hours_old", 4320))
             if hours_old > 0:
                 kwargs["hours_old"] = hours_old
             if params.get("location"):
                 kwargs["location"] = params["location"]
+            elif sites_group == native_sites and country != "worldwide":
+                kwargs["location"] = country  # LinkedIn ignores country_indeed
             if is_remote:
                 kwargs["is_remote"] = True
             if params.get("job_type"):
@@ -321,10 +329,12 @@ def run_search(params):
                 result = scrape_jobs(**kwargs)
                 if not result.empty:
                     all_jobs.append(result)
-                    queries_used.append({"query": search_query, "count": len(result)})
+                # jobspy logs a blocked site and returns nothing, so count each one
+                found = result["site"].value_counts() if not result.empty else {}
+                for site in sites_group:
+                    queries_used.append({"query": f"{search_query} ({site})", "count": int(found.get(site, 0))})
             except Exception as e:
-                queries_used.append({"query": search_query, "count": 0, "error": str(e)})
-                continue
+                queries_used.append({"query": f"{search_query} ({', '.join(sites_group)})", "count": 0, "error": str(e)})
 
     if not all_jobs:
         return {"jobs": [], "queries": queries_used, "total": 0}
@@ -334,58 +344,44 @@ def run_search(params):
     if "job_url" in jobs.columns:
         jobs = jobs.drop_duplicates(subset=["job_url"], keep="first")
 
-    min_salary = int(params.get("min_salary", 0))
-    if min_salary > 0 and "min_amount" in jobs.columns:
-        jobs = jobs[(jobs["min_amount"].isna()) | (jobs["min_amount"] >= min_salary)]
+    min_salary = int(params["min_salary"] or 0)
 
     scored_jobs = []
     for _, job in jobs.iterrows():
-        desc = str(job.get("description", ""))
-        title = str(job.get("title", ""))
+        if below_min_salary(job, min_salary):
+            continue
+        desc = clean(job.get("description"))
+        title = clean(job.get("title"))
         total, pct, breakdown = score_job(desc, title, fp)
 
-        min_amt = job.get("min_amount")
-        max_amt = job.get("max_amount")
-        salary_str = ""
-        try:
-            if pd.notna(min_amt) and pd.notna(max_amt):
-                salary_str = f"${min_amt:,.0f} - ${max_amt:,.0f}"
-            elif pd.notna(min_amt):
-                salary_str = f"${min_amt:,.0f}+"
-            elif pd.notna(max_amt):
-                salary_str = f"Up to ${max_amt:,.0f}"
-        except (TypeError, ValueError):
-            pass
-
         # Determine apply URL and easy-apply status
-        direct_url = str(job.get("job_url_direct", "") or "")
-        if direct_url in ("", "nan", "None"):
-            direct_url = ""
-        job_url = str(job.get("job_url", ""))
+        direct_url = clean(job.get("job_url_direct"))
+        job_url = clean(job.get("job_url"))
         is_easy_apply = not direct_url and "linkedin.com" in job_url
         if is_easy_apply:
             apply_url = job_url.split("?")[0].rstrip("/") + "/apply/"
-        elif direct_url:
-            apply_url = direct_url
         else:
-            apply_url = job_url
+            apply_url = direct_url or job_url
 
         scored_jobs.append({
-            "title": str(job.get("title", "")),
-            "company": str(job.get("company", "")),
-            "location": str(job.get("location", "")),
+            "title": title,
+            "company": clean(job.get("company")),
+            "location": clean(job.get("location")),
             "url": job_url,
             "apply_url": apply_url,
             "easy_apply": is_easy_apply,
-            "salary": salary_str,
-            "source": str(job.get("site", "")),
-            "posted": str(job.get("date_posted", "")),
-            "description": str(job.get("description", ""))[:3000],
+            "salary": format_salary(job),
+            "source": clean(job.get("site")),
+            "posted": clean(job.get("date_posted")),
+            "description": desc[:3000],
             "score": pct,
             "breakdown": breakdown,
         })
 
-    scored_jobs.sort(key=lambda x: x["score"], reverse=True)
+    # The same posting on two boards shows once
+    scored_jobs = merge_duplicates(scored_jobs)
+    # US-only roles go last, whatever they score
+    scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
 
     return {
         "jobs": scored_jobs[:50],
@@ -923,6 +919,7 @@ HTML = r"""<!DOCTYPE html>
   .match-tag.tech { background: var(--purple-dim); color: var(--purple); }
   .match-tag.domain { background: var(--green-dim); color: var(--green); }
 
+  .job-card-result .also-on { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
   .job-card-result .card-footer {
     display: flex;
     align-items: center;
@@ -1375,6 +1372,17 @@ HTML = r"""<!DOCTYPE html>
   .toast.error { border-color: var(--red); }
 
   @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } }
+
+  .query-chip.failed { color: var(--red); }
+  .blocked-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--red-dim); color: var(--red); }
+
+  @media (max-width: 768px) {
+    nav { padding: 0 12px; }
+    .profile-badge { display: none; }
+    .search-layout { grid-template-columns: 1fr; }
+    .search-sidebar { position: static; max-height: none; border-right: none; border-bottom: 1px solid var(--border); }
+    .results-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -1480,9 +1488,8 @@ HTML = r"""<!DOCTYPE html>
         <div class="site-chips" id="site-chips">
           <span class="site-chip active" data-site="linkedin">LinkedIn</span>
           <span class="site-chip active" data-site="indeed">Indeed</span>
-          <span class="site-chip active" data-site="google">Google</span>
           <span class="site-chip active" data-site="gupy">Gupy</span>
-          <span class="site-chip active" data-site="vagas">Vagas.com.br</span>
+          <span class="site-chip" data-site="vagas" title="Rarely has remote tech roles; slow">Vagas.com.br</span>
         </div>
       </div>
 
@@ -1556,7 +1563,7 @@ HTML = r"""<!DOCTYPE html>
         </div>
         <div class="form-group full-width">
           <label>Default sites (comma-separated)</label>
-          <input type="text" id="cfg-sites" value="linkedin,indeed,google,gupy,vagas">
+          <input type="text" id="cfg-sites" value="linkedin,indeed,gupy">
         </div>
         <div class="form-group full-width">
           <div class="toggle-row">
@@ -1643,11 +1650,11 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <div class="form-group">
       <label>Sites (comma-separated)</label>
-      <input type="text" id="cron-sites" value="linkedin,indeed,google,gupy,vagas">
+      <input type="text" id="cron-sites" value="linkedin,indeed,gupy">
     </div>
     <div class="form-group">
       <label>Min match score to auto-save (%)</label>
-      <input type="number" id="cron-min-score" value="50" min="0" max="100">
+      <input type="number" id="cron-min-score" value="40" min="0" max="100">
     </div>
     <div style="display:flex;gap:8px;margin-top:16px">
       <button class="btn btn-primary" style="flex:1" onclick="saveCronJob()">Save</button>
@@ -1704,12 +1711,12 @@ function applyDefaults() {
   $('s-location').value = d.location || '';
   $('s-remote').checked = !!d.is_remote;
   $('s-salary').value = d.min_salary || '';
-  $('s-hours').value = d.hours_old || 4320;
+  $('s-hours').value = d.hours_old ?? 4320;
   $('s-results').value = d.results_wanted || 15;
   $('s-country').value = d.country || 'worldwide';
 
   // Set site chips
-  const activeSites = (d.sites || 'linkedin,indeed,google').split(',').map(s=>s.trim());
+  const activeSites = (d.sites || 'linkedin,indeed,gupy').split(',').map(s=>s.trim());
   document.querySelectorAll('.site-chip').forEach(chip => {
     chip.classList.toggle('active', activeSites.includes(chip.dataset.site));
   });
@@ -1718,19 +1725,16 @@ function applyDefaults() {
 async function saveDefaults() {
   const $ = id => document.getElementById(id);
   config.search_defaults = {
+    ...config.search_defaults,
     location: $('cfg-location').value,
     country: $('cfg-country').value,
     results_wanted: parseInt($('cfg-results').value) || 15,
-    hours_old: parseInt($('cfg-hours').value) || 4320,
+    hours_old: intOr($('cfg-hours').value, 4320),
     min_salary: parseInt($('cfg-salary').value) || 0,
     sites: $('cfg-sites').value,
     is_remote: $('cfg-remote').checked,
   };
-  await fetch('/api/config', {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(config)
-  });
+  if (!await putConfig()) return;
   applyDefaults();
   toast('Defaults saved', 'success');
 }
@@ -1804,15 +1808,15 @@ function getSearchParams() {
   const $ = id => document.getElementById(id);
   const region = $('s-country').value;
 
-  // When "Worldwide", only use globally-capable boards (LinkedIn, Google)
+  // When "Worldwide", only use boards that search beyond one country
   let sites;
   if (region === 'worldwide') {
-    const globalSites = ['linkedin', 'google', 'gupy'];
+    const globalSites = ['linkedin', 'gupy'];
     sites = [...document.querySelectorAll('.site-chip.active')]
       .map(c => c.dataset.site)
       .filter(s => globalSites.includes(s))
       .join(',');
-    if (!sites) sites = 'linkedin,google,gupy';
+    if (!sites) sites = 'linkedin,gupy';
   } else {
     sites = [...document.querySelectorAll('.site-chip.active')].map(c => c.dataset.site).join(',');
   }
@@ -1823,9 +1827,9 @@ function getSearchParams() {
     is_remote: $('s-remote').checked,
     job_type: $('s-jobtype').value,
     min_salary: parseInt($('s-salary').value) || 0,
-    hours_old: parseInt($('s-hours').value) || 4320,
+    hours_old: intOr($('s-hours').value, 4320),
     results_wanted: parseInt($('s-results').value) || 15,
-    country: region === 'worldwide' ? 'USA' : region,
+    country: region,
     sites: sites || 'linkedin',
   };
 }
@@ -1855,9 +1859,18 @@ async function runSearch() {
   }
 }
 
-async function pollSearch(id) {
-  const res = await fetch('/api/search/' + id);
-  const data = await res.json();
+async function pollSearch(id, failures = 0) {
+  let data;
+  try {
+    const res = await fetch('/api/search/' + id);
+    data = await res.json();
+  } catch (e) {
+    if (failures < 3) {
+      setTimeout(() => pollSearch(id, failures + 1), 2000);
+      return;
+    }
+    data = {status: 'error', error: 'Lost contact with the server. Try again.'};
+  }
 
   if (data.status === 'running') {
     setTimeout(() => pollSearch(id), 2000);
@@ -1868,9 +1881,11 @@ async function pollSearch(id) {
   btn.disabled = false;
   btn.textContent = 'Search Jobs';
 
-  if (data.status === 'error') {
+  const error = data.status === 'not_found' ? 'The server restarted during this search. Try again.'
+    : data.error || (data.result || {}).error;
+  if (error) {
     document.getElementById('results-area').innerHTML =
-      `<div class="empty-results"><div class="icon">&#9888;</div><p>${esc(data.error)}</p></div>`;
+      `<div class="empty-results"><div class="icon">&#9888;</div><p>${esc(error)}</p></div>`;
     return;
   }
 
@@ -1878,12 +1893,19 @@ async function pollSearch(id) {
   renderResults(data.result);
 }
 
+function queriesHTML(queries) {
+  if (!queries || !queries.length) return '';
+  return '<div class="queries-bar">' + queries.map(q =>
+    `<span class="query-chip${q.error ? ' failed' : ''}" title="${esc(q.error || '')}">${esc(q.query)} <span class="count">${q.error ? 'failed' : q.count}</span></span>`
+  ).join('') + '</div>';
+}
+
 function renderResults(data) {
   const area = document.getElementById('results-area');
   const jobs = data.jobs || [];
 
   if (jobs.length === 0) {
-    area.innerHTML = '<div class="empty-results"><div class="icon">&#128566;</div><p>No jobs found. Try adjusting your filters.</p></div>';
+    area.innerHTML = '<div class="empty-results"><div class="icon">&#128566;</div><p>No jobs found. Try adjusting your filters.</p></div>' + queriesHTML(data.queries);
     return;
   }
 
@@ -1896,21 +1918,15 @@ function renderResults(data) {
   html += `<div class="results-header">
     <div>
       <h2>${data.total} jobs found</h2>
-      <span class="results-meta">${data.profile ? data.profile.name + ' &middot; ' : ''}${data.profile ? data.profile.skills + ' skills, ' + data.profile.techs + ' techs, ' + data.profile.years + 'y exp' : ''}</span>
+      <span class="results-meta">${data.profile ? esc(data.profile.name) + ' &middot; ' : ''}${data.profile ? data.profile.skills + ' skills, ' + data.profile.techs + ' techs, ' + data.profile.years + 'y exp' : ''}</span>
     </div>
   </div>`;
 
   // Queries
-  if (data.queries && data.queries.length > 0) {
-    html += '<div class="queries-bar">';
-    for (const q of data.queries) {
-      html += `<span class="query-chip">${esc(q.query)} <span class="count">${q.count}</span></span>`;
-    }
-    html += '</div>';
-  }
+  html += queriesHTML(data.queries);
 
   // Platform legend (only show platforms that have results)
-  const platforms = [...new Set(jobs.map(j => (j.source || '').toLowerCase().replace(/\s+/g, '_')))];
+  const platforms = [...new Set(jobs.map(j => srcKey(j.source)))];
   const platformNames = {linkedin:'LinkedIn', indeed:'Indeed', google:'Google', gupy:'Gupy', vagas:'Vagas.com.br'};
   if (platforms.length > 1) {
     html += '<div class="platform-legend">';
@@ -1926,7 +1942,8 @@ function renderResults(data) {
     const j = jobs[i];
     const sClass = j.score >= 60 ? 'high' : j.score >= 35 ? 'mid' : 'low';
     const isSaved = savedUrls.has(j.url);
-    const src = (j.source || '').toLowerCase().replace(/\s+/g, '_');
+    const src = srcKey(j.source);
+    const applyUrl = safeUrl(j.apply_url) || safeUrl(j.url);
 
     html += `<div class="job-card-result" data-source="${esc(src)}" onclick="showResultDetail(${i})">
       <div class="top-row">
@@ -1935,9 +1952,11 @@ function renderResults(data) {
       </div>
       <div class="subtitle">
         <span class="source-dot" style="background:var(--src-${src})"></span>
-        ${esc(j.company)}${j.location ? ' &middot; ' + esc(j.location) : ''}
+        ${esc(j.company || 'Company not given')}${j.location ? ' &middot; ' + esc(j.location) : ''}
         ${j.easy_apply ? '<span class="easy-apply-badge">easy apply</span>' : ''}
+        ${(j.breakdown || {}).blocked ? `<span class="blocked-badge" title="${esc(j.breakdown.blocked)}">US only</span>` : ''}
       </div>`;
+    if ((j.also_on || []).length) html += `<div class="also-on">Also on ${j.also_on.map(o => esc(platformNames[srcKey(o.source)] || o.source)).join(', ')}</div>`;
 
     // Tags — max 5 total, deduplicate techs that already appear in skills
     const bd = j.breakdown || {};
@@ -1950,13 +1969,13 @@ function renderResults(data) {
 
     // Footer: date + salary + actions
     html += `<div class="card-footer">`;
-    if (j.posted && j.posted !== 'nan') html += `<span>${esc(j.posted)}</span>`;
+    if (j.posted) html += `<span>${esc(j.posted)}</span>`;
     if (j.salary) html += `<span class="salary">${esc(j.salary)}</span>`;
     html += `<span class="actions">
       <button class="btn btn-save btn-small ${isSaved ? 'saved' : ''}" onclick="event.stopPropagation();saveResult(${i}, this)" ${isSaved ? 'disabled' : ''}>
         ${isSaved ? '✓' : 'Save'}
       </button>
-      ${j.apply_url || j.url ? `<a href="${esc(j.apply_url || j.url)}" target="_blank" class="btn btn-small" style="background:var(--accent);color:white" onclick="event.stopPropagation()">Apply</a>` : ''}
+      ${applyUrl ? `<a href="${applyUrl}" target="_blank" rel="noopener" class="btn btn-small" style="background:var(--accent);color:white" onclick="event.stopPropagation()">Apply</a>` : ''}
     </span>`;
     html += `</div>`;
 
@@ -1987,7 +2006,8 @@ function showResultDetail(idx) {
       </span>
     </div>
     ${j.salary ? `<div class="detail"><div class="detail-label">Salary</div><div class="detail-value">${esc(j.salary)}</div></div>` : ''}
-    ${j.url ? `<div class="detail"><div class="detail-label">Link</div><div class="detail-value"><a href="${esc(j.url)}" target="_blank">${esc(j.url)}</a></div></div>` : ''}
+    ${bd.blocked ? `<div class="detail"><div class="detail-label">US only</div><div class="detail-value">${esc(bd.blocked)}</div></div>` : ''}
+    ${safeUrl(j.url) ? `<div class="detail"><div class="detail-label">Link</div><div class="detail-value"><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">${esc(j.url)}</a></div></div>` : ''}
     ${j.source ? `<div class="detail"><div class="detail-label">Source</div><div class="detail-value">${esc(j.source)}</div></div>` : ''}
     ${bd.skills && bd.skills.length ? `<div class="detail"><div class="detail-label">Matching Skills</div><div class="detail-value">${bd.skills.map(s => esc(s)).join(', ')}</div></div>` : ''}
     ${bd.techs && bd.techs.length ? `<div class="detail"><div class="detail-label">Matching Tech</div><div class="detail-value">${bd.techs.map(t => esc(t)).join(', ')}</div></div>` : ''}
@@ -2020,6 +2040,7 @@ async function saveResult(idx, btn) {
       })
     });
     const data = await res.json();
+    if (!data.ok && data.error !== 'duplicate') throw new Error(data.error);
     if (data.ok) {
       btn.textContent = '✓';
       btn.classList.add('saved');
@@ -2117,13 +2138,7 @@ async function onDrop(e, status) {
   if (draggedId === null) return;
   const job = boardJobs.find(j => j.id === draggedId);
   if (job && job.status !== status) {
-    job.status = status;
-    renderBoard();
-    await fetch('/api/jobs/' + draggedId, {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({status})
-    });
+    await updateJobField(draggedId, 'status', status);
   }
   draggedId = null;
 }
@@ -2140,14 +2155,13 @@ function showBoardDetail(id) {
   const job = boardJobs.find(j => j.id === id);
   if (!job) return;
   const modal = document.getElementById('modal');
-  const url = job.url ? `<a href="${esc(job.url)}" target="_blank">${esc(job.url)}</a>` : 'N/A';
-  const desc = job.description ? esc(job.description).slice(0, 2000).replace(/\n/g, '<br>') : '';
+  const desc = job.description ? esc(job.description.slice(0, 2000)).replace(/\n/g, '<br>') : '';
 
   modal.innerHTML = `
     <h2>${esc(job.title)}</h2>
     <div class="company">${esc(job.company)} ${job.location ? '&middot; ' + esc(job.location) : ''}</div>
     <div style="display:flex;gap:8px;margin:10px 0">
-      ${job.url ? `<a href="${esc(job.url)}" target="_blank" class="btn btn-small" style="background:var(--accent);color:white">Apply</a>` : ''}
+      ${safeUrl(job.url) ? `<a href="${safeUrl(job.url)}" target="_blank" rel="noopener" class="btn btn-small" style="background:var(--accent);color:white">Apply</a>` : ''}
       <select onchange="updateJobField(${job.id},'status',this.value)" style="font-size:12px;padding:4px 8px;border-radius:4px;background:var(--surface2);color:var(--text);border:1px solid var(--border)">
         ${COLUMNS.map(s => `<option value="${s}" ${job.status === s ? 'selected' : ''}>${s}</option>`).join('')}
       </select>
@@ -2166,11 +2180,15 @@ function showBoardDetail(id) {
 }
 
 async function updateJobField(id, field, value) {
-  await fetch('/api/jobs/' + id, {
+  const res = await fetch('/api/jobs/' + id, {
     method: 'PATCH',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({[field]: value})
-  });
+  }).catch(() => ({ok: false}));
+  if (!res.ok) {
+    toast('Could not save the change', 'error');
+    return;
+  }
   const job = boardJobs.find(j => j.id === id);
   if (job) {
     job[field] = value;
@@ -2191,9 +2209,9 @@ function renderSettings() {
   $('cfg-location').value = d.location || '';
   $('cfg-country').value = d.country || 'worldwide';
   $('cfg-results').value = d.results_wanted || 15;
-  $('cfg-hours').value = d.hours_old || 4320;
+  $('cfg-hours').value = d.hours_old ?? 4320;
   $('cfg-salary').value = d.min_salary || 0;
-  $('cfg-sites').value = d.sites || 'linkedin,indeed,google,gupy,vagas';
+  $('cfg-sites').value = d.sites || 'linkedin,indeed,gupy';
   $('cfg-remote').checked = !!d.is_remote;
 
   renderCronList();
@@ -2213,6 +2231,7 @@ function renderCronList() {
     const tags = [];
     if (params.search_term) tags.push(params.search_term);
     if (params.is_remote) tags.push('remote');
+    if (params.country) tags.push(params.country);
     if (params.location) tags.push(params.location);
     if (params.min_salary) tags.push('$' + params.min_salary.toLocaleString() + '+');
     if (params.sites) tags.push(params.sites);
@@ -2255,8 +2274,8 @@ function openCronModal(data) {
   $('cron-remote').checked = true;
   $('cron-jobtype').value = '';
   $('cron-salary').value = '0';
-  $('cron-sites').value = 'linkedin,indeed,google,gupy,vagas';
-  $('cron-min-score').value = '50';
+  $('cron-sites').value = 'linkedin,indeed,gupy';
+  $('cron-min-score').value = '40';
   $('cron-modal').classList.add('active');
 }
 
@@ -2274,8 +2293,8 @@ function editCron(idx) {
   $('cron-remote').checked = !!p.is_remote;
   $('cron-jobtype').value = p.job_type || '';
   $('cron-salary').value = p.min_salary || 0;
-  $('cron-sites').value = p.sites || 'linkedin,indeed,google,gupy,vagas';
-  $('cron-min-score').value = c.min_score || 50;
+  $('cron-sites').value = p.sites || 'linkedin,indeed,gupy';
+  $('cron-min-score').value = intOr(c.min_score, 40);
   $('cron-modal').classList.add('active');
 }
 
@@ -2286,13 +2305,21 @@ function closeCronModal() {
 
 async function saveCronJob() {
   const $ = id => document.getElementById(id);
+  const editing = editingCronId !== null;
+  const old = editing ? config.cron_jobs[editingCronId] : {};
+  const d = config.search_defaults || {};
   const cron = {
+    ...old,
     name: $('cron-name').value.trim() || 'Search',
     schedule: $('cron-schedule').value,
-    enabled: true,
-    min_score: parseInt($('cron-min-score').value) || 50,
+    enabled: editing ? !!old.enabled : true,
+    min_score: intOr($('cron-min-score').value, 40),
     last_run: null,
     search_params: {
+      country: d.country || 'worldwide',
+      hours_old: d.hours_old ?? 4320,
+      results_wanted: d.results_wanted || 15,
+      ...(old.search_params || {}),
       search_term: $('cron-term').value.trim(),
       location: $('cron-location').value.trim(),
       is_remote: $('cron-remote').checked,
@@ -2302,43 +2329,31 @@ async function saveCronJob() {
     }
   };
 
-  if (editingCronId !== null) {
-    cron.last_run = config.cron_jobs[editingCronId].last_run;
+  if (editing) {
+    cron.last_run = old.last_run;
     config.cron_jobs[editingCronId] = cron;
   } else {
     config.cron_jobs = config.cron_jobs || [];
     config.cron_jobs.push(cron);
   }
 
-  await fetch('/api/config', {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(config)
-  });
+  if (!await putConfig()) return;
 
   closeCronModal();
   renderCronList();
-  toast(editingCronId !== null ? 'Schedule updated' : 'Schedule created', 'success');
+  toast(editing ? 'Schedule updated' : 'Schedule created', 'success');
 }
 
 async function toggleCron(idx, enabled) {
   config.cron_jobs[idx].enabled = enabled;
-  await fetch('/api/config', {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(config)
-  });
+  if (!await putConfig()) return;
   toast(enabled ? 'Schedule enabled' : 'Schedule paused', 'success');
 }
 
 async function deleteCron(idx) {
   if (!confirm('Delete this scheduled search?')) return;
   config.cron_jobs.splice(idx, 1);
-  await fetch('/api/config', {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(config)
-  });
+  if (!await putConfig()) return;
   renderCronList();
   toast('Schedule deleted');
 }
@@ -2349,13 +2364,15 @@ async function runCronNow(idx) {
 
   // Fill search form and run
   const p = c.search_params || {};
+  const d = config.search_defaults || {};
   const $ = id => document.getElementById(id);
   $('s-term').value = p.search_term || '';
   $('s-location').value = p.location || '';
   $('s-remote').checked = !!p.is_remote;
   $('s-jobtype').value = p.job_type || '';
   $('s-salary').value = p.min_salary || '';
-  $('s-hours').value = p.hours_old || 4320;
+  $('s-hours').value = p.hours_old ?? d.hours_old ?? 4320;
+  $('s-country').value = p.country || d.country || 'worldwide';
   if (p.sites) {
     document.querySelectorAll('.site-chip').forEach(chip => {
       chip.classList.toggle('active', p.sites.split(',').map(s=>s.trim()).includes(chip.dataset.site));
@@ -2369,9 +2386,33 @@ async function runCronNow(idx) {
 // --- Helpers ---
 function esc(str) {
   if (!str) return '';
-  const d = document.createElement('div');
-  d.textContent = str;
-  return d.innerHTML;
+  return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// Scraped links: only web addresses, never javascript:
+function safeUrl(url) {
+  return /^https?:\/\//i.test(url || '') ? esc(url) : '';
+}
+
+function srcKey(source) {
+  return (source || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+}
+
+// parseInt that keeps 0 ("All time")
+function intOr(value, fallback) {
+  const n = parseInt(value);
+  return isNaN(n) ? fallback : n;
+}
+
+async function putConfig() {
+  const res = await fetch('/api/config', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(config)
+  });
+  if (res.ok) config = (await res.json()).config;
+  else toast('Could not save settings', 'error');
+  return res.ok;
 }
 
 function getApplyUrl(job) {
@@ -2411,6 +2452,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(html.encode())
+
+    def _json_body(self):
+        """The request's JSON object, or None after answering 4xx.
+
+        Requiring the JSON content type also stops other sites from posting
+        here: browsers must ask first (preflight) and are never allowed.
+        """
+        try:
+            body = self._read_body()  # always read it: an unread body resets the connection
+        except ValueError:
+            body = None
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            self._json({"error": "send application/json"}, 415)
+            return None
+        if not isinstance(body, dict):
+            self._json({"error": "bad request"}, 400)
+            return None
+        return body
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -2513,6 +2572,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = _search_results.get(search_id, {"status": "not_found"})
             self._json(result)
 
+        elif path.startswith("/api/"):
+            self._json({"error": "not found"}, 404)
+
         else:
             self._html(HTML)
 
@@ -2533,20 +2595,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/search":
-            params = self._read_body()
+            params = self._json_body()
+            if params is None:
+                return
             search_id = start_search_async(params)
             self._json({"search_id": search_id})
 
         elif path == "/api/jobs":
-            body = self._read_body()
+            body = self._json_body()
+            if body is None:
+                return
+            if not body.get("title"):
+                self._json({"ok": False, "error": "title is required"}, 400)
+                return
             ok, result = save_job(
                 body.get("title", ""),
-                body.get("company", ""),
-                body.get("location", ""),
-                body.get("url", ""),
-                body.get("salary", ""),
-                body.get("source", ""),
-                body.get("description", ""),
+                body.get("company") or "",
+                body.get("location") or "",
+                body.get("url") or "",
+                body.get("salary") or "",
+                body.get("source") or "",
+                body.get("description") or "",
             )
             if ok:
                 self._json({"ok": True, "id": result})
@@ -2562,9 +2631,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            cfg = self._read_body()
-            save_config(cfg)
-            self._json({"ok": True})
+            cfg = self._json_body()
+            if cfg is None:
+                return
+            if not isinstance(cfg.get("search_defaults"), dict) or not isinstance(cfg.get("cron_jobs"), list):
+                self._json({"error": "bad request"}, 400)
+                return
+            save_config_from_page(cfg)
+            self._json({"ok": True, "config": cfg})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -2575,10 +2649,12 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/jobs/"):
             try:
                 job_id = int(path.split("/")[-1])
-                body = self._read_body()
-                update_job(job_id, body)
-                self._json({"ok": True})
-            except (ValueError, json.JSONDecodeError):
+                body = self._json_body()
+                if body is None:
+                    return
+                found = update_job(job_id, body)
+                self._json({"ok": found}, 200 if found else 404)
+            except ValueError:
                 self._json({"error": "bad request"}, 400)
         else:
             self._json({"error": "not found"}, 404)
@@ -2590,8 +2666,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/jobs/"):
             try:
                 job_id = int(path.split("/")[-1])
-                delete_job(job_id)
-                self._json({"ok": True})
+                found = delete_job(job_id)
+                self._json({"ok": found}, 200 if found else 404)
             except ValueError:
                 self._json({"error": "bad request"}, 400)
         else:
@@ -2619,12 +2695,15 @@ def run_cron_scheduler():
         "weekly": 7 * 24 * 3600,
     }
 
+    with _config_lock:  # schedules saved before they had ids
+        if os.path.exists(CONFIG_PATH):
+            save_config(add_cron_ids(load_config()))
+
     while True:
         time.sleep(60)  # Check every minute
         try:
             cfg = load_config()
             now = datetime.now()
-            changed = False
 
             for cron in cfg.get("cron_jobs", []):
                 if not cron.get("enabled"):
@@ -2646,9 +2725,10 @@ def run_cron_scheduler():
 
                 if should_run:
                     try:
-                        params = cron.get("search_params", {})
-                        result = run_search(params)
-                        min_score = cron.get("min_score", 50)
+                        result = run_search(cron.get("search_params", {}))
+                        if result.get("error"):
+                            raise RuntimeError(result["error"])
+                        min_score = cron.get("min_score", 40)
 
                         # Auto-save jobs above min_score
                         saved_urls = set()
@@ -2661,6 +2741,8 @@ def run_cron_scheduler():
 
                         saved_count = 0
                         for job in result.get("jobs", []):
+                            if "blocked" in job["breakdown"]:
+                                continue
                             if job["score"] >= min_score and job["url"] not in saved_urls:
                                 ok, _ = save_job(
                                     job["title"], job["company"], job["location"],
@@ -2670,23 +2752,34 @@ def run_cron_scheduler():
                                     saved_urls.add(job["url"])
                                     saved_count += 1
 
-                        cron["last_run"] = now.isoformat()[:19]
-                        changed = True
                         print(f"[cron] Ran '{cron.get('name')}': {len(result.get('jobs',[]))} found, {saved_count} saved")
                     except Exception as e:
                         print(f"[cron] Error running '{cron.get('name')}': {e}")
-                        cron["last_run"] = now.isoformat()[:19]
-                        changed = True
-
-            if changed:
-                save_config(cfg)
-        except Exception:
-            pass
+                    mark_cron_run(cron.get("id"), now.isoformat()[:19])
+        except Exception as e:
+            print(f"[cron] Scheduler error: {e}")
 
 
 def _ensure_schema():
-    """Ensure DB has all required columns (safe migration)."""
+    """Create the jobs table if needed and add missing columns (safe migration)."""
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            company TEXT NOT NULL,
+            location TEXT,
+            url TEXT,
+            salary TEXT,
+            source TEXT,
+            description TEXT,
+            notes TEXT,
+            status TEXT DEFAULT 'interested',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
     if "notes" not in cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN notes TEXT DEFAULT ''")
@@ -2696,11 +2789,6 @@ def _ensure_schema():
 
 
 if __name__ == "__main__":
-    if not os.path.exists(DB_PATH):
-        print(f"Database not found at {DB_PATH}")
-        print("Run job searches via Claude first to create the database.")
-        exit(1)
-
     _ensure_schema()
 
     _mode = auth_mode(HOST, AUTH_ENABLED, ALLOW_UNAUTHENTICATED)
