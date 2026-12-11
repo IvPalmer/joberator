@@ -1013,6 +1013,7 @@ def match_jobs(
         title = clean(job.get("title"))
         total, pct, breakdown = _score_job(desc, title, fp)
         scored_jobs.append({"title": title, "company": clean(job.get("company")), "source": clean(job.get("site")),
+                            "location": clean(job.get("location")),
                             "url": clean(job.get("job_url")), "score": total, "breakdown": breakdown, "row": (total, pct, breakdown, job)})
 
     # The same posting on two boards shows once

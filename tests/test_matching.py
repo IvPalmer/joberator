@@ -38,6 +38,14 @@ def test_merge_duplicates():
     assert sorted(j["url"] for j in kept) == ["b", "c", "d", "e", "f", "g", "h"], kept
     assert kept[0]["also_on"] == [{"source": "indeed", "url": "a"}]
     assert kept[0]["breakdown"]["blocked"] == "US citizens only"  # a restriction in any copy stays
+    # two vacancies, one per country, each on two boards: two postings, restriction on the US one only
+    jobs = [dict(job(u, src, sc), location=loc, breakdown={"blocked": "US only"} if loc == "Austin, TX, USA" else {})
+            for u, src, sc, loc in [("1", "linkedin", 90, "Brazil"), ("2", "linkedin", 80, "Austin, TX, USA"),
+                                    ("3", "indeed", 70, "São Paulo, Brasil"), ("4", "indeed", 60, "United States")]]
+    kept = merge_duplicates(jobs)
+    assert [(j["url"], [o["url"] for o in j["also_on"]], bool(j["breakdown"])) for j in kept] == [
+        ("1", ["3"], False), ("2", ["4"], True)], kept
+    assert score_job("", "Data Engineer (Remote)", fp(skills=["数据分析"]))[2]["skills"] == []
 
 
 def fp(**profile):

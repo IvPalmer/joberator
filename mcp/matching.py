@@ -10,6 +10,8 @@ from datetime import datetime
 
 def has_term(term: str, text: str) -> bool:
     """Whole-word match (plural allowed), so "go" is not in "ongoing" nor "sql" in "nosql"."""
+    if not term.strip():  # a skill in another script folds to nothing
+        return False
     plural = "s?" if len(term) > 3 else ""
     return re.search(rf"(?<![\w+#&]){re.escape(term)}{plural}(?![\w+#&])", text) is not None
 
@@ -46,23 +48,38 @@ def job_key(title: str, company: str) -> tuple:
     return norm(company), norm(title)
 
 
+def _country(location: str) -> str:
+    """"br", "us" or "" (unknown) for a board's location text."""
+    loc = fold(clean(location))
+    if re.search(r"\bbra[sz]il\b", loc):
+        return "br"
+    if re.search(r"united states|\busa?\b", loc):
+        return "us"
+    return ""
+
+
 def merge_duplicates(jobs: list) -> list:
     """Keep the best-scored copy of each posting; the others become its "also_on" links.
 
-    jobs: dicts with title, company, source, url, score and breakdown. Only copies on different
-    boards merge: one board listing the same title twice means two vacancies. Jobs without a
-    company are kept as is. A US-only restriction found in any copy stays on the kept one.
+    jobs: dicts with title, company, location, source, url, score and breakdown. Only copies on
+    different boards in the same country (or an unknown one) merge: one board listing the same
+    title twice means two vacancies. Jobs without a company are kept as is. A US-only
+    restriction found in any copy stays on the kept one.
     """
-    kept, by_key = [], {}
+    kept, groups = [], {}
     for job in sorted(jobs, key=lambda j: j["score"], reverse=True):
         key = job_key(job["title"], job["company"])
-        first = by_key.get(key) if key[0] else None
-        boards = {first["source"], *(o["source"] for o in first["also_on"])} if first else set()
-        if first is None or job["source"] in boards:
+        country = _country(job.get("location", ""))
+        first = next((g for g in groups.get(key, []) if key[0] and job["source"] not in g["_boards"]
+                      and (not country or not g["_country"] or country == g["_country"])), None)
+        if first is None:
             job.setdefault("also_on", [])
-            by_key.setdefault(key, job)
+            groups.setdefault(key, []).append({"job": job, "_boards": {job["source"]}, "_country": country})
             kept.append(job)
             continue
+        first["_boards"].add(job["source"])
+        first["_country"] = first["_country"] or country
+        first = first["job"]
         first["also_on"].append({"source": job["source"], "url": job["url"]})
         if job["breakdown"].get("blocked") and not first["breakdown"].get("blocked"):
             first["breakdown"]["blocked"] = job["breakdown"]["blocked"]
