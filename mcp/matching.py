@@ -73,7 +73,7 @@ _OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|world
 def work_auth_blocker(text: str) -> str:
     """The sentence that limits a job to people in the US, or ""."""
     # "U.S." ends a sentence only before a capital letter
-    for sentence in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+|(?<=U\.S\.)\s+(?=[A-Z](?!itizen))|\n", text):
+    for sentence in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+|(?<=U\.S\.)\s+(?=[A-Z])(?!(?i:citizen|resident|only))|\n", text):
         hit = _US_ONLY.search(sentence)
         if hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence):
             return sentence.strip()[:200]
