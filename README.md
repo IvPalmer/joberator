@@ -2,7 +2,7 @@
 
 Job search automation platform with smart matching and a visual dashboard.
 
-Search LinkedIn, Indeed, Google Jobs, Gupy, and Vagas.com.br — with profile-based scoring and application tracking.
+Search LinkedIn, Indeed, Gupy, and Vagas.com.br — with profile-based scoring and application tracking.
 
 ## Setup
 
@@ -52,7 +52,7 @@ Opens at `http://localhost:5151`.
 
 ## Dashboard
 
-- **Search tab** — Search 5 platforms simultaneously, results scored against your profile
+- **Search tab** — Search 4 platforms simultaneously, results scored against your profile
 - **Board tab** — Kanban board to track applications (interested → applied → interviewing → offered)
 - **Settings tab** — Search defaults, scheduled searches, profile info
 
@@ -61,13 +61,15 @@ Opens at `http://localhost:5151`.
 ### Multi-Platform Search
 - **LinkedIn** — Global remote + regional results
 - **Indeed** — Regional (e.g., br.indeed.com for Brazil)
-- **Google Jobs** — Aggregated listings
-- **Gupy** — Brazilian tech job platform (public API)
-- **Vagas.com.br** — Brazilian job board (web scraping)
+- **Gupy** — Brazilian tech job platform (the search its public portal uses); also in the MCP tools
+- **Vagas.com.br** — Brazilian job board (web scraping). Off by default: it rarely lists remote tech roles
+- Google Jobs, Glassdoor and ZipRecruiter block the scraper (checked 2026-12-11), so they are no longer searched
+- The same posting on two boards shows once, with a link to the other board
 
 ### Smart Matching
 - Auto-generates search queries from your LinkedIn profile
-- Scores every result by skill match, tech overlap, seniority, and domain relevance
+- Scores every result by skill match, tech overlap, seniority, and domain relevance; Portuguese titles ("Engenheiro de Dados") count like their English form
+- Scheduled searches auto-save jobs from 40% up by default (in one real search, the top fifth)
 - Color-coded match percentages (high/mid/low)
 
 ### Application Tracking
@@ -125,11 +127,8 @@ All data is stored locally in `~/.joberator/`:
 
 ## Troubleshooting
 
-**"Database not found" on dashboard start**
-Run `bash scripts/install.sh` to initialize the database.
-
 **No search results / only LinkedIn results**
-Make sure all platforms are selected (colored chips in the sidebar). Brazilian platforms (Gupy, Vagas) need Market set to "Brazil".
+Each search lists how many jobs every platform returned; a platform that failed says so (hover for the error). Make sure all platforms are selected (colored chips in the sidebar). Brazilian platforms (Gupy, Vagas) need Market set to "Brazil".
 
 **LinkedIn cookie errors**
 Re-open LinkedIn in Chrome, make sure you're logged in, then re-run the profile sync command. The `li_at` cookie expires periodically.
