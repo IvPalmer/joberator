@@ -17,7 +17,11 @@ import brazil_scrapers
 import job_search_server as server
 
 
+calls = []
+
+
 def linkedin(**kw):
+    calls.append(kw)
     return pd.DataFrame([{"site": "linkedin", "title": "Data Engineer", "company": "Acme", "job_url": "https://l/1",
                           "date_posted": date.today(), "description": "Python. US citizens only."}])
 
@@ -36,8 +40,81 @@ def test_match_jobs_merges_copies_and_keeps_restrictions():
     with open(server.PROFILE_PATH, "w") as f:
         json.dump({"first_name": "A", "location": "Brazil", "skills": ["Python"]}, f)
     out = server.match_jobs("data engineer", sites="linkedin,gupy")
-    assert out.count("\n## ") == 1 and "**Also on" in out and "**US only:**" in out, out
+    # a restriction in either copy excludes the posting, listed apart with its other board
+    assert out.count("\n## ") == 0 and "(also on gupy: https://g/1)" in out.split("# Excluded")[1], out
     assert "No jobs found. Tried: google skipped" in server.match_jobs("x", sites="google")
+
+
+def test_match_jobs_defaults_fit_the_profile_and_list_exclusions_apart():
+    with open(server.PROFILE_PATH, "w") as f:
+        json.dump({"first_name": "A", "location": "Curitiba, Paraná, Brasil", "skills": ["Python"]}, f)
+    calls.clear()
+    real = brazil_scrapers.search_gupy
+    brazil_scrapers.search_gupy = lambda *a: [{**job, "company": "Other"} for job in gupy(*a)]
+    try:
+        out = server.match_jobs("data engineer")
+    finally:
+        brazil_scrapers.search_gupy = real
+    # remote, every board, the profile's country for Indeed and LinkedIn
+    assert "*Search: remote, Brazil, linkedin,indeed,gupy*" in out, out
+    assert {c["country_indeed"] for c in calls} == {"Brazil"} and all(c["is_remote"] for c in calls), calls
+    assert calls[0]["location"] == "Brazil" and "location" not in calls[1]  # Indeed searches its country
+    # the restricted copy is listed apart with its reason, the Gupy one ranks as eligible
+    ranked, excluded = out.split("# Excluded")
+    assert '**Eligibility:** eligible: "listed on gupy"' in ranked and "https://g/1" in ranked, out
+    assert '"US citizens only."' in excluded and "https://l/1" in excluded, out
+    # the dashboard's saved defaults win, and arguments win over them
+    with open(server.CONFIG_PATH, "w") as f:
+        json.dump({"search_defaults": {"is_remote": False, "sites": "gupy", "country": "worldwide"}}, f)
+    assert "*Search: worldwide, gupy*" in server.match_jobs("data engineer")
+    calls.clear()
+    server.match_jobs("data engineer", sites="linkedin,indeed", is_remote=True)
+    assert [c["site_name"] for c in calls] == [["linkedin"]] and "location" not in calls[0], calls
+    os.remove(server.CONFIG_PATH)
+
+
+def test_match_jobs_reports_dead_boards():
+    def down(**kw):
+        raise ConnectionError("429 Too Many Requests")
+
+    def gupy_down(*a):
+        raise RuntimeError("503 Service Unavailable")
+    real = server.scrape_jobs, brazil_scrapers.search_gupy
+    server.scrape_jobs, brazil_scrapers.search_gupy = down, gupy_down
+    try:
+        out = server.match_jobs("data engineer")
+    finally:
+        server.scrape_jobs, brazil_scrapers.search_gupy = real
+    assert out.startswith("No jobs found") and "**Board errors:**" in out, out
+    assert 'linkedin "data engineer": 429 Too Many Requests' in out and "gupy" in out and "503" in out, out
+    server.scrape_jobs = down
+    try:
+        out = server.match_jobs("data engineer")  # Gupy still answers: results plus the error
+    finally:
+        server.scrape_jobs = real[0]
+    assert "## 1. Data Engineer" in out and "**Board errors:** linkedin" in out, out
+
+
+def test_employer_boards_report_failures():
+    import employer_sources
+
+    def fetch(site, board):
+        if site == "lever":
+            raise OSError("HTTP Error 404: Not Found")
+        return json.dumps({"jobs": [{"title": "Senior Data Engineer", "company_name": "Acme",
+                                     "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+                                     "location": {"name": "Remote"}, "content": "&lt;p&gt;Python&lt;/p&gt;"}]})
+
+    real, employer_sources.fetch = employer_sources.fetch, fetch
+    try:
+        out = server.match_jobs("data engineer", sites="greenhouse,lever")
+        assert "gitlab (greenhouse) 1" in out, out  # the shipped example list
+        assert "toptal (lever) failed: OSError" in out and "skipped" not in out, out
+        assert "**Source:** greenhouse" in out
+        out = server.search_jobs("data engineer", sites="greenhouse")
+        assert "boards.greenhouse.io/acme/jobs/1" in out, out
+    finally:
+        employer_sources.fetch = real
 
 
 if __name__ == "__main__":

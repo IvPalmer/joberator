@@ -19,6 +19,7 @@ from urllib.parse import urlparse, parse_qs
 # Add mcp/ to path so we can import matching.py and job_search_server
 _mcp_dir = os.path.join(os.path.dirname(__file__), "..", "mcp")
 sys.path.insert(0, _mcp_dir)
+from tracking import ELIGIBILITY, ensure_schema, outcome_report  # noqa: E402
 
 # Auto-relaunch with the MCP venv Python if jobspy isn't available
 _venv_python = os.path.join(_mcp_dir, ".venv", "bin", "python")
@@ -88,19 +89,28 @@ def add_cron_ids(cfg):
 def save_config_from_page(cfg):
     """Save the page's config, keeping run times the scheduler recorded since it loaded."""
     with _config_lock:
-        ran = {c.get("id"): c.get("last_run") for c in load_config()["cron_jobs"]}
+        stored = {c.get("id"): c for c in load_config()["cron_jobs"]}
         for cron in add_cron_ids(cfg)["cron_jobs"]:
-            cron["last_run"] = max(cron.get("last_run") or "", ran.get(cron["id"]) or "") or None
+            old = stored.get(cron["id"], {})
+            cron["last_run"] = max(cron.get("last_run") or "", old.get("last_run") or "") or None
+            if (old.get("last_attempt") or "") >= (cron.get("last_attempt") or ""):
+                cron["last_attempt"], cron["last_error"] = old.get("last_attempt"), old.get("last_error")
         save_config(cfg)
 
 
-def mark_cron_run(cron_id, when):
-    """Record a run on the current config, not on the copy loaded before the search."""
+def mark_cron_run(cron_id, when, error=None, done=True):
+    """Record a run on the current config, not on the copy loaded before the search.
+
+    done=False is a failed run: last_run keeps the last good one so the search is retried.
+    error is shown on the schedule (also for a run that worked with some boards failing).
+    """
     with _config_lock:
         cfg = load_config()
         for cron in cfg["cron_jobs"]:
             if cron.get("id") == cron_id:
-                cron["last_run"] = when
+                cron["last_attempt"], cron["last_error"] = when, error
+                if done:
+                    cron["last_run"] = when
         save_config(cfg)
 
 
@@ -122,18 +132,42 @@ def delete_job(job_id):
     return found
 
 
-def save_job(title, company, location, url, salary, source, description):
-    """Save job, returning (True, id) or (False, 'duplicate') if URL exists."""
+def tracking_fields(job):
+    """Score, scoring version and eligibility to store with a saved job, from a search result
+    (score + breakdown) or a request body (flat fields). Invalid values are dropped."""
+    bd = job.get("breakdown") if isinstance(job.get("breakdown"), dict) else {}
+    elig = bd.get("eligibility") if isinstance(bd.get("eligibility"), dict) else {}
+    fields = {"score": job.get("score"), "score_version": job.get("score_version", bd.get("score_version")),
+              "eligibility": job.get("eligibility", elig.get("status")),
+              "eligibility_evidence": job.get("eligibility_evidence", elig.get("evidence")),
+              "resume_variant": job.get("resume_variant")}
+    out = {}
+    for key, value in fields.items():
+        if key in ("score", "score_version"):
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+        elif isinstance(value, str) and value.strip() and (key != "eligibility" or value in ELIGIBILITY):
+            out[key] = value.strip()[:500]
+    return out
+
+
+def save_job(title, company, location, url, salary, source, description, tracking=None):
+    """Save job, returning (True, id) or (False, 'duplicate') if URL exists.
+
+    tracking: tracking_fields() of the job, stored for the outcome report.
+    """
     conn = sqlite3.connect(DB_PATH)
     if url:
         existing = conn.execute("SELECT id FROM jobs WHERE url = ?", (url,)).fetchone()
         if existing:
             conn.close()
             return False, "duplicate"
+    extra = tracking or {}
+    cols = "".join(f", {k}" for k in extra)
     cur = conn.execute(
-        """INSERT INTO jobs (title, company, location, url, salary, source, description, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'interested', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
-        (title, company, location, url, salary, source, description),
+        f"""INSERT INTO jobs (title, company, location, url, salary, source, description, status, created_at, updated_at{cols})
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'interested', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP{', ?' * len(extra)})""",
+        (title, company, location, url, salary, source, description, *extra.values()),
     )
     job_id = cur.lastrowid
     conn.commit()
@@ -142,11 +176,11 @@ def save_job(title, company, location, url, salary, source, description):
 
 
 def update_job(job_id, fields):
-    """Update status and/or notes. Returns False if the job does not exist.
+    """Update status, notes and/or resume variant. Returns False if the job does not exist.
 
     Raises ValueError when there is nothing valid to update.
     """
-    updates = {k: v for k, v in fields.items() if k in ("status", "notes")}
+    updates = {k: v for k, v in fields.items() if k in ("status", "notes", "resume_variant")}
     if not updates or updates.get("status", "interested") not in VALID_STATUSES:
         raise ValueError("invalid status or nothing to update")
     conn = sqlite3.connect(DB_PATH)
@@ -160,6 +194,57 @@ def update_job(job_id, fields):
     return found
 
 
+def _run_tables(conn):
+    """Fresh-queue tables, kept apart from the jobs table: URLs seen by any search, and each run."""
+    conn.execute("CREATE TABLE IF NOT EXISTS seen_jobs (url TEXT PRIMARY KEY, first_seen TEXT NOT NULL)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT,
+                    finished_at TEXT, total INTEGER, new INTEGER, failures TEXT)""")
+
+
+def record_run(jobs, queries, kind="search", limit=None):
+    """Mark each job new unless one of its URLs was shown by an earlier run, and store the run.
+
+    jobs: scored dicts with url and also_on, best first (each gets "new" and "first_seen"); queries:
+    the board notes, whose errors become the run's failures. limit: how many jobs the run shows;
+    jobs is cut to that many in place, new ones first (kept in their order), so every new job
+    counted can be opened. Only shown jobs are marked seen: one cut off is still new next time.
+    Returns the run summary (total: all jobs found; new: the new ones shown).
+    """
+    now = datetime.now().isoformat(timespec="seconds")
+    failures = [{"board": q["query"], "error": q["error"]} for q in queries if q.get("error")]
+    total = len(jobs)
+    conn = sqlite3.connect(DB_PATH)
+    _run_tables(conn)
+    urls_of = {}
+    for i, job in enumerate(jobs):
+        urls = urls_of[i] = [u for u in [job.get("url")] + [o["url"] for o in job.get("also_on", [])] if u]
+        seen = [r[0] for r in conn.execute(
+            f"SELECT first_seen FROM seen_jobs WHERE url IN ({','.join('?' * len(urls))})", urls)] if urls else []
+        job["new"], job["first_seen"] = not seen, min(seen) if seen else now
+    if limit is not None and total > limit:
+        keep = set(sorted(range(total), key=lambda i: not jobs[i]["new"])[:limit])
+        jobs[:] = [job for i, job in enumerate(jobs) if i in keep]
+        urls_of = dict(enumerate(urls_of[i] for i in sorted(keep)))
+    for i, job in enumerate(jobs):
+        conn.executemany("INSERT OR IGNORE INTO seen_jobs VALUES (?, ?)", [(u, job["first_seen"]) for u in urls_of[i]])
+    new = sum(job["new"] for job in jobs)
+    conn.execute("INSERT INTO runs (kind, finished_at, total, new, failures) VALUES (?, ?, ?, ?, ?)",
+                 (kind, now, total, new, json.dumps(failures)))
+    conn.commit()
+    conn.close()
+    return {"kind": kind, "finished_at": now, "total": total, "new": new, "failures": failures}
+
+
+def last_run():
+    """The latest run (manual or scheduled) with its board failures, or None."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    _run_tables(conn)
+    row = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    return {**dict(row), "failures": json.loads(row["failures"] or "[]")} if row else None
+
+
 def get_profile():
     if os.path.exists(PROFILE_PATH):
         with open(PROFILE_PATH) as f:
@@ -167,12 +252,13 @@ def get_profile():
     return None
 
 
-def run_search(params):
+def run_search(params, kind="search"):
     """Run a job search using jobspy + brazilian scrapers + scoring engine."""
     from jobspy import scrape_jobs
     from matching import (below_min_salary, build_profile_fingerprint, clean, format_salary,
                           generate_search_queries, merge_duplicates, score_job)
     from brazil_scrapers import portuguese_queries, search_gupy, search_vagas
+    from employer_sources import SITES as EMPLOYER_SITES, collect as collect_employers
 
     profile = get_profile()
     if not profile:
@@ -205,11 +291,17 @@ def run_search(params):
     oldest = (datetime.now() - timedelta(hours=hours_old)).strftime("%Y-%m-%d") if hours_old > 0 else ""
 
     queries_used = [{"query": f"{s} (no longer searched)", "count": 0, "error": "this board blocks the search"}
-                        for s in site_list if s not in brazil_sites | jobspy_sites]
+                        for s in site_list if s not in brazil_sites | jobspy_sites | set(EMPLOYER_SITES)]
     br_site_list = [s for s in site_list if s in brazil_sites]
     js_site_list = [s for s in site_list if s in jobspy_sites]
 
     all_jobs = []
+    # Employer boards and remote feeds: one fetch per board, filtered by every query
+    found, boards = collect_employers(site_list, queries, is_remote, hours_old, params.get("job_type", ""))
+    queries_used += boards
+    if found:
+        import pandas as pd
+        all_jobs.append(pd.DataFrame(found))
     for query in queries:
         # --- Brazilian scrapers (use PT variants) ---
         br_queries = portuguese_queries(query) if br_site_list else []
@@ -280,7 +372,7 @@ def run_search(params):
                 queries_used.append({"query": f"{search_query} ({', '.join(sites_group)})", "count": 0, "error": str(e)})
 
     if not all_jobs:
-        return {"jobs": [], "queries": queries_used, "total": 0}
+        return {"jobs": [], "queries": queries_used, "total": 0, "run": record_run([], queries_used, kind)}
 
     import pandas as pd
     jobs = pd.concat(all_jobs, ignore_index=True)
@@ -295,7 +387,7 @@ def run_search(params):
             continue
         desc = clean(job.get("description"))
         title = clean(job.get("title"))
-        total, pct, breakdown = score_job(desc, title, fp)
+        total, pct, breakdown = score_job(desc, title, fp, clean(job.get("location")), clean(job.get("site")))
 
         # Determine apply URL and easy-apply status
         direct_url = clean(job.get("job_url_direct"))
@@ -325,11 +417,13 @@ def run_search(params):
     scored_jobs = merge_duplicates(scored_jobs)
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
+    run = record_run(scored_jobs, queries_used, kind, limit=50)  # cuts scored_jobs to 50, new ones first
 
     return {
-        "jobs": scored_jobs[:50],
+        "jobs": scored_jobs,
         "queries": queries_used,
-        "total": len(scored_jobs),
+        "total": run["total"],
+        "run": run,
         "profile": {
             "name": f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip(),
             "skills": len(fp["skills"]),
@@ -410,6 +504,11 @@ HTML = r"""<!DOCTYPE html>
     --src-google: #34a853;
     --src-gupy: #f22d8a;
     --src-vagas: #ff6600;
+    --src-greenhouse: #24a47f;
+    --src-lever: #7c8aa5;
+    --src-ashby: #5b5bd6;
+    --src-weworkremotely: #2b9fd8;
+    --src-remotive: #e5484d;
   }
 
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -634,6 +733,11 @@ HTML = r"""<!DOCTYPE html>
   .site-chip.active[data-site="google"] { background: var(--src-google); }
   .site-chip.active[data-site="gupy"] { background: var(--src-gupy); }
   .site-chip.active[data-site="vagas"] { background: var(--src-vagas); }
+  .site-chip.active[data-site="greenhouse"] { background: var(--src-greenhouse); }
+  .site-chip.active[data-site="lever"] { background: var(--src-lever); }
+  .site-chip.active[data-site="ashby"] { background: var(--src-ashby); }
+  .site-chip.active[data-site="weworkremotely"] { background: var(--src-weworkremotely); }
+  .site-chip.active[data-site="remotive"] { background: var(--src-remotive); }
 
   .btn {
     padding: 9px 16px;
@@ -783,6 +887,11 @@ HTML = r"""<!DOCTYPE html>
   .job-card-result[data-source="google"] { border-left-color: var(--src-google); }
   .job-card-result[data-source="gupy"] { border-left-color: var(--src-gupy); }
   .job-card-result[data-source="vagas"] { border-left-color: var(--src-vagas); }
+  .job-card-result[data-source="greenhouse"] { border-left-color: var(--src-greenhouse); }
+  .job-card-result[data-source="lever"] { border-left-color: var(--src-lever); }
+  .job-card-result[data-source="ashby"] { border-left-color: var(--src-ashby); }
+  .job-card-result[data-source="weworkremotely"] { border-left-color: var(--src-weworkremotely); }
+  .job-card-result[data-source="remotive"] { border-left-color: var(--src-remotive); }
 
   .job-card-result .top-row {
     display: flex;
@@ -822,6 +931,29 @@ HTML = r"""<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
+  .new-badge {
+    display: inline-block;
+    font-size: 8px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 2px;
+    background: var(--green);
+    color: #0a0a0c;
+    flex-shrink: 0;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+  }
+
+  .last-run {
+    font-size: 12px;
+    color: var(--text-dim);
+    margin-bottom: 10px;
+  }
+
+  .last-run .failed { color: var(--red); }
+
+  .new-only { font-size: 12px; color: var(--text-dim); display: flex; align-items: center; gap: 4px; }
 
   .easy-apply-badge {
     display: inline-block;
@@ -1433,6 +1565,11 @@ HTML = r"""<!DOCTYPE html>
           <span class="site-chip active" data-site="indeed">Indeed</span>
           <span class="site-chip active" data-site="gupy">Gupy</span>
           <span class="site-chip" data-site="vagas" title="Rarely has remote tech roles; slow">Vagas.com.br</span>
+          <span class="site-chip" data-site="greenhouse" title="Companies in ~/.joberator/employers.json">Greenhouse</span>
+          <span class="site-chip" data-site="lever" title="Companies in ~/.joberator/employers.json">Lever</span>
+          <span class="site-chip" data-site="ashby" title="Companies in ~/.joberator/employers.json">Ashby</span>
+          <span class="site-chip" data-site="weworkremotely" title="Remote programming feeds">We Work Remotely</span>
+          <span class="site-chip" data-site="remotive" title="Remote jobs via Remotive (refreshed at most every 6 hours)">Remotive</span>
         </div>
       </div>
 
@@ -1442,6 +1579,7 @@ HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="results-area" id="results-area">
+      <div class="last-run" id="last-run"></div>
       <div class="empty-results">
         <div class="icon">&#128270;</div>
         <p>Hit "Search Jobs" to find matches</p>
@@ -1620,7 +1758,7 @@ let editingCronId = null;
 
 // --- Init ---
 async function init() {
-  await Promise.all([loadBoardJobs(), loadConfig(), loadProfile(), loadFingerprint()]);
+  await Promise.all([loadBoardJobs(), loadConfig(), loadProfile(), loadFingerprint(), loadLastRun()]);
   applyDefaults();
 }
 
@@ -1754,7 +1892,7 @@ function getSearchParams() {
   // When "Worldwide", only use boards that search beyond one country
   let sites;
   if (region === 'worldwide') {
-    const globalSites = ['linkedin', 'gupy'];
+    const globalSites = ['linkedin', 'gupy', 'greenhouse', 'lever', 'ashby', 'weworkremotely', 'remotive'];
     sites = [...document.querySelectorAll('.site-chip.active')]
       .map(c => c.dataset.site)
       .filter(s => globalSites.includes(s))
@@ -1836,6 +1974,31 @@ async function pollSearch(id, failures = 0) {
   renderResults(data.result);
 }
 
+// The latest run, scheduled ones included: what was new and which boards failed
+function runHTML(run) {
+  if (!run || !run.finished_at) return '';
+  const fails = run.failures || [];
+  return `Last run (${esc(run.kind)}, ${esc(run.finished_at.replace('T', ' '))}): ${run.new} new of ${run.total}` +
+    (fails.length ? ` &middot; <span class="failed">${fails.length} board${fails.length > 1 ? 's' : ''} failed: ` +
+      fails.map(f => `<span title="${esc(f.error)}">${esc(f.board)}</span>`).join(', ') + '</span>' : '');
+}
+
+async function loadLastRun() {
+  try {
+    const run = await (await fetch('/api/runs/last')).json();
+    const el = document.getElementById('last-run');
+    if (el) el.innerHTML = runHTML(run);
+  } catch (e) {}
+}
+
+let newOnly = false;
+function toggleNewOnly(on) {
+  newOnly = on;
+  renderResults(lastResult);
+}
+
+let lastResult = null;
+
 function queriesHTML(queries) {
   if (!queries || !queries.length) return '';
   return '<div class="queries-bar">' + queries.map(q =>
@@ -1844,11 +2007,13 @@ function queriesHTML(queries) {
 }
 
 function renderResults(data) {
+  lastResult = data;
   const area = document.getElementById('results-area');
   const jobs = data.jobs || [];
+  const run = data.run || {};
 
   if (jobs.length === 0) {
-    area.innerHTML = '<div class="empty-results"><div class="icon">&#128566;</div><p>No jobs found. Try adjusting your filters.</p></div>' + queriesHTML(data.queries);
+    area.innerHTML = `<div class="last-run">${runHTML(run)}</div>` + '<div class="empty-results"><div class="icon">&#128566;</div><p>No jobs found. Try adjusting your filters.</p></div>' + queriesHTML(data.queries);
     return;
   }
 
@@ -1863,14 +2028,17 @@ function renderResults(data) {
       <h2>${data.total} jobs found</h2>
       <span class="results-meta">${data.profile ? esc(data.profile.name) + ' &middot; ' : ''}${data.profile ? data.profile.skills + ' skills, ' + data.profile.techs + ' techs, ' + data.profile.years + 'y exp' : ''}</span>
     </div>
+    ${data.run ? `<label class="new-only"><input type="checkbox" ${newOnly ? 'checked' : ''} onchange="toggleNewOnly(this.checked)"> New only (${run.new} new since last run)</label>` : ''}
   </div>`;
+  html += `<div class="last-run">${runHTML(run)}</div>`;
 
   // Queries
   html += queriesHTML(data.queries);
 
   // Platform legend (only show platforms that have results)
   const platforms = [...new Set(jobs.map(j => srcKey(j.source)))];
-  const platformNames = {linkedin:'LinkedIn', indeed:'Indeed', google:'Google', gupy:'Gupy', vagas:'Vagas.com.br'};
+  const platformNames = {linkedin:'LinkedIn', indeed:'Indeed', google:'Google', gupy:'Gupy', vagas:'Vagas.com.br',
+    greenhouse:'Greenhouse', lever:'Lever', ashby:'Ashby', weworkremotely:'We Work Remotely', remotive:'Remotive'};
   if (platforms.length > 1) {
     html += '<div class="platform-legend">';
     for (const p of platforms) {
@@ -1883,6 +2051,7 @@ function renderResults(data) {
   html += '<div class="results-grid">';
   for (let i = 0; i < jobs.length; i++) {
     const j = jobs[i];
+    if (newOnly && !j.new) continue;
     const sClass = j.score >= 60 ? 'high' : j.score >= 35 ? 'mid' : 'low';
     const isSaved = savedUrls.has(j.url);
     const src = srcKey(j.source);
@@ -1896,8 +2065,9 @@ function renderResults(data) {
       <div class="subtitle">
         <span class="source-dot" style="background:var(--src-${src})"></span>
         ${esc(j.company || 'Company not given')}${j.location ? ' &middot; ' + esc(j.location) : ''}
+        ${j.new ? '<span class="new-badge" title="Not seen in an earlier run">new</span>' : ''}
         ${j.easy_apply ? '<span class="easy-apply-badge">easy apply</span>' : ''}
-        ${(j.breakdown || {}).blocked ? `<span class="blocked-badge" title="${esc(j.breakdown.blocked)}">US only</span>` : ''}
+        ${(j.breakdown || {}).blocked ? `<span class="blocked-badge" title="${esc(j.breakdown.blocked)}">Excluded</span>` : ''}
       </div>`;
     if ((j.also_on || []).length) html += `<div class="also-on">Also on ${j.also_on.map(o => esc(platformNames[srcKey(o.source)] || o.source)).join(', ')}</div>`;
 
@@ -1949,7 +2119,8 @@ function showResultDetail(idx) {
       </span>
     </div>
     ${j.salary ? `<div class="detail"><div class="detail-label">Salary</div><div class="detail-value">${esc(j.salary)}</div></div>` : ''}
-    ${bd.blocked ? `<div class="detail"><div class="detail-label">US only</div><div class="detail-value">${esc(bd.blocked)}</div></div>` : ''}
+    ${bd.eligibility ? `<div class="detail"><div class="detail-label">Eligibility: ${esc(bd.eligibility.status)}</div><div class="detail-value">${esc(bd.eligibility.evidence)}</div></div>` : ''}
+    ${(bd.missing_required || []).length ? `<div class="detail"><div class="detail-label">Missing (required)</div><div class="detail-value">${bd.missing_required.map(s => esc(s)).join(', ')}</div></div>` : ''}
     ${safeUrl(j.url) ? `<div class="detail"><div class="detail-label">Link</div><div class="detail-value"><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">${esc(j.url)}</a></div></div>` : ''}
     ${j.source ? `<div class="detail"><div class="detail-label">Source</div><div class="detail-value">${esc(j.source)}</div></div>` : ''}
     ${bd.skills && bd.skills.length ? `<div class="detail"><div class="detail-label">Matching Skills</div><div class="detail-value">${bd.skills.map(s => esc(s)).join(', ')}</div></div>` : ''}
@@ -1980,6 +2151,10 @@ async function saveResult(idx, btn) {
         salary: j.salary,
         source: j.source,
         description: j.description,
+        score: j.score,
+        score_version: (j.breakdown || {}).score_version,
+        eligibility: ((j.breakdown || {}).eligibility || {}).status,
+        eligibility_evidence: ((j.breakdown || {}).eligibility || {}).evidence,
       })
     });
     const data = await res.json();
@@ -2111,6 +2286,13 @@ function showBoardDetail(id) {
     </div>
     ${job.salary ? `<div class="detail"><div class="detail-label">Salary</div><div class="detail-value">${esc(job.salary)}</div></div>` : ''}
     ${job.source ? `<div class="detail"><div class="detail-label">Source</div><div class="detail-value">${esc(job.source)}</div></div>` : ''}
+    ${job.eligibility ? `<div class="detail"><div class="detail-label">Eligibility: ${esc(job.eligibility)}</div><div class="detail-value">${esc(job.eligibility_evidence || '')}</div></div>` : ''}
+    <div class="detail">
+      <div class="detail-label">Resume variant</div>
+      <input type="text" value="${esc(job.resume_variant || '')}" placeholder="Which resume you sent"
+        style="width:100%;font-size:12px;padding:6px;border-radius:4px;background:var(--surface2);color:var(--text);border:1px solid var(--border)"
+        onchange="updateJobField(${job.id},'resume_variant',this.value)">
+    </div>
     <div class="detail">
       <div class="detail-label">Notes</div>
       <textarea id="job-notes-${job.id}" style="width:100%;min-height:60px;font-size:12px;padding:6px;border-radius:4px;background:var(--surface2);color:var(--text);border:1px solid var(--border);resize:vertical"
@@ -2188,6 +2370,7 @@ function renderCronList() {
         </label>
       </div>
       <div class="cron-schedule">${esc(formatSchedule(c.schedule))} ${c.last_run ? '&middot; Last: ' + esc(c.last_run) : ''}</div>
+      ${c.last_error ? `<div class="cron-schedule" style="color:var(--red)">${c.last_attempt > (c.last_run || '') ? 'Failed' : 'Some boards failed'} ${esc(c.last_attempt || '')}: ${esc(c.last_error)}</div>` : ''}
       <div class="cron-params">${tags.map(t => '<span>' + esc(t) + '</span>').join('')}</div>
       <div class="cron-params" style="margin-top:2px">
         ${c.min_score ? '<span>Min score: ' + c.min_score + '%</span>' : ''}
@@ -2449,6 +2632,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json({})
 
+        elif path == "/api/report/outcomes":
+            self._json(get_outcome_report())
+        elif path == "/api/runs/last":
+            self._json(last_run() or {})
+
         elif path.startswith("/api/search/"):
             search_id = path.split("/")[-1]
             with _search_lock:
@@ -2486,6 +2674,7 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("salary") or "",
                 body.get("source") or "",
                 body.get("description") or "",
+                tracking_fields(body),
             )
             if ok:
                 self._json({"ok": True, "id": result})
@@ -2583,12 +2772,31 @@ def run_cron_scheduler():
                             should_run = True
                     except (ValueError, TypeError):
                         should_run = True
+                # a failed run is retried after an hour (or its interval if shorter), not every minute
+                attempt = cron.get("last_attempt") or ""
+                if should_run and attempt > (last_run or ""):
+                    try:
+                        should_run = (now - datetime.fromisoformat(attempt)).total_seconds() >= min(interval, 3600)
+                    except ValueError:
+                        pass
 
                 if should_run:
+                    error, done = None, False
                     try:
-                        result = run_search(cron.get("search_params", {}))
+                        result = run_search(cron.get("search_params", {}), kind=f"schedule: {cron.get('name', '')}")
                         if result.get("error"):
                             raise RuntimeError(result["error"])
+                        failed = [q for q in result.get("queries", []) if q.get("error")]
+                        if failed:
+                            error = "; ".join(f"{q['query']}: {q['error']}" for q in failed)[:500]
+                            if len(failed) == len(result["queries"]):
+                                raise RuntimeError(f"every board failed: {error}")
+                        # jobspy logs a block (LinkedIn 429) and returns no rows, so a run where
+                        # every query found nothing is flagged; it still counts as a run, so a
+                        # blocked board is not hit again every hour. One empty query is normal.
+                        queries = result.get("queries", [])
+                        if not error and queries and not any(q.get("count") for q in queries):
+                            error = "no results from any board (possible blocking)"
                         min_score = cron.get("min_score", 40)
 
                         # Auto-save jobs above min_score
@@ -2607,50 +2815,45 @@ def run_cron_scheduler():
                             if job["score"] >= min_score and job["url"] not in saved_urls:
                                 ok, _ = save_job(
                                     job["title"], job["company"], job["location"],
-                                    job["url"], job["salary"], job["source"], job["description"]
+                                    job["url"], job["salary"], job["source"], job["description"],
+                                    tracking_fields(job),
                                 )
                                 if ok:
                                     saved_urls.add(job["url"])
                                     saved_count += 1
 
                         print(f"[cron] Ran '{cron.get('name')}': {len(result.get('jobs',[]))} found, {saved_count} saved")
+                        done = True
                     except Exception as e:
+                        error = str(e)[:500]
                         print(f"[cron] Error running '{cron.get('name')}': {e}")
-                    mark_cron_run(cron.get("id"), now.isoformat()[:19])
+                    mark_cron_run(cron.get("id"), now.isoformat()[:19], error, done)
         except Exception as e:
             print(f"[cron] Scheduler error: {e}")
 
 
 def _ensure_schema():
-    """Create the jobs table if needed and add missing columns (safe migration)."""
+    """Create the jobs and history tables if needed and add missing columns (safe migration)."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            company TEXT NOT NULL,
-            location TEXT,
-            url TEXT,
-            salary TEXT,
-            source TEXT,
-            description TEXT,
-            notes TEXT,
-            status TEXT DEFAULT 'interested',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-    if "notes" not in cols:
-        conn.execute("ALTER TABLE jobs ADD COLUMN notes TEXT DEFAULT ''")
-        conn.commit()
-        print("[db] Added 'notes' column")
+    for name in ensure_schema(conn):
+        print(f"[db] Added '{name}' column")
     conn.close()
+
+
+def get_outcome_report():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return outcome_report(conn)
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
     _ensure_schema()
+    if "--report" in sys.argv:  # applications -> interviews by source, score band, resume variant
+        print(json.dumps(get_outcome_report(), indent=2))
+        sys.exit()
 
     # Start cron scheduler in background
     cron_thread = threading.Thread(target=run_cron_scheduler, daemon=True)
