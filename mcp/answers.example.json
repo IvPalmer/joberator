@@ -5,6 +5,7 @@
     "last_name": "Example",
     "email": "ana.example@example.com",
     "phone": "+55 11 90000-0000",
+    "phone_country": {"iso": "br", "name": "Brazil", "dial_code": "55"},
     "location": "Sao Paulo, SP, Brazil",
     "country": "Brazil",
     "timezone": "America/Sao_Paulo (UTC-3)",

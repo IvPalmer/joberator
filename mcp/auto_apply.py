@@ -86,10 +86,16 @@ def ensure_apply_schema(conn):
             required INTEGER,
             answer TEXT,
             source TEXT,                   -- bank:<key> | bank:question | prep:cover_note | default:decline | config:resume_path
-            outcome TEXT                   -- filled | skipped | needs_input
+            outcome TEXT,                  -- filled | skipped | needs_input
+            options TEXT,                  -- JSON array of exact offered labels
+            cache_key TEXT
         );
         CREATE INDEX IF NOT EXISTS application_answers_job ON application_answers (job_id);
     """)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(application_answers)")}
+    for name in ("options", "cache_key"):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE application_answers ADD COLUMN {name} TEXT")
     conn.commit()
 
 
@@ -115,10 +121,13 @@ def log_attempt(conn, job_id, action, result, mode=None, ats=None, url=None, rea
         "INSERT INTO application_attempts (job_id, action, mode, ats, url, result, reason, screenshot, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (job_id, action, mode, ats, url, result, reason, screenshot, _now()))
     for f in fields:
-        conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, required, answer, source, outcome)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        options = f.get("options") or []
+        cache_key = f.get("cache_key", bank_mod.question_key(f["question"], options))
+        conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, required, answer, source, outcome, options, cache_key)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (cur.lastrowid, job_id, f["question"], f["type"], int(bool(f["required"])),
-                      None if f.get("answer") is None else str(f["answer"]), f.get("source"), f["outcome"]))
+                      None if f.get("answer") is None else str(f["answer"]), f.get("source"), f["outcome"],
+                      json.dumps(options, ensure_ascii=False), cache_key))
     conn.commit()
     return cur.lastrowid
 
@@ -138,8 +147,10 @@ def last_attempt(conn, job_id, action=None):
         return None
     out = dict(row)
     out["answers"] = [dict(r) for r in conn.execute(
-        "SELECT question, field_type, required, answer, source, outcome FROM application_answers WHERE attempt_id = ? ORDER BY id",
+        "SELECT question, field_type, required, answer, source, outcome, options, cache_key FROM application_answers WHERE attempt_id = ? ORDER BY id",
         (row["id"],))]
+    for answer in out["answers"]:
+        answer["options"] = json.loads(answer["options"]) if answer["options"] is not None else None
     return out
 
 
@@ -355,6 +366,7 @@ EXTRACT_JS = r"""
   for (const el of root.querySelectorAll('input, select, textarea')) {
     const type = (el.getAttribute('type') || el.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'search'].includes(type)) continue;
+    if (el.closest('.iti__dropdown-content')) continue; // the phone widget's search is not a question
     if (el.closest('header, nav, footer')) continue;
     if (type === 'radio' || type === 'checkbox') {
       const c = box(el); if (!shown(c || el.parentElement)) continue;
@@ -376,6 +388,24 @@ EXTRACT_JS = r"""
     const f = {type: role === 'combobox' ? 'combobox' : (el.tagName === 'SELECT' ? 'select' : type),
                label: labelOf(el), id: id(el), name: el.name || el.id || '', required: false};
     f.required = req(el, f.label);
+    const phoneBlock = el.closest('.phone-input');
+    const countryControls = phoneBlock ? [...phoneBlock.querySelectorAll('.phone-input__country input[role="combobox"]')].filter(shown) : [];
+    if (countryControls.includes(el) && phoneBlock.querySelector('input[type="tel"]')) {
+      f.type = 'phone_country_combo'; f.phone_block = id(phoneBlock);
+    }
+    const iti = type === 'tel' && el.closest('.iti');
+    const button = iti && iti.querySelector('button.iti__selected-country');
+    if (type === 'tel' && countryControls.length) {
+      f.type = 'iti_phone';
+      if (countryControls.length === 1) f.country_control = id(countryControls[0]);
+    } else if (iti && shown(button)) {
+      f.type = 'iti_phone'; f.widget = id(iti);
+      fields.push({type: 'iti_country', label: f.label + ' country', required: f.required,
+        id: id(button), widget: f.widget,
+        options: [...iti.querySelectorAll('li[data-country-code][data-dial-code]')].map(o => ({
+          id: id(o), label: text(o.querySelector('.iti__country-name')), iso: o.dataset.countryCode,
+          dial_code: o.dataset.dialCode}))});
+    }
     if (el.tagName === 'SELECT') {
       f.options = [...el.options].filter(o => o.value !== '' && text(o)).map(o => text(o));
       f.option_items = [...el.options].map(o => ({id: id(o), label: text(o), value: o.value}));
@@ -451,21 +481,51 @@ def _open_form(page, url: str, ats: str):
     return found
 
 
+def _combobox_menu(page, box, field=None):
+    controls = box.get_attribute("aria-controls")
+    if controls:
+        return page.locator(f'[id={json.dumps(controls)}] [role="option"]:visible')
+    if field and field["type"] == "phone_country_combo":
+        return page.locator(f'[data-jb="{field["phone_block"]}"] [role="option"]:visible')
+    return page.locator('[role="option"]:visible')
+
+
+def _field_options(page, f: dict) -> list:
+    if f["type"] in ("combobox", "phone_country_combo"):
+        box = page.locator(f'[data-jb="{f["id"]}"]')
+        try:
+            box.focus()
+            page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(300)
+            return [text.strip() for text in _combobox_menu(page, box, f).all_inner_texts() if text.strip()]
+        finally:
+            page.keyboard.press("Escape")
+    return [o["label"] if isinstance(o, dict) else o for o in f.get("options") or []]
+
+
 def _fill_combobox(page, selector: str, answer, synonyms=None, field=None):
     """A react-select style combobox: open it from the keyboard and click the visible option whose
     text is exactly the matched one (never a substring match)."""
     box = page.locator(selector)
+    if field and field["type"] == "phone_country_combo":
+        box.fill("")  # capture the unfiltered option set before any country-name search
     box.focus()
     page.keyboard.press("ArrowDown")
     page.wait_for_timeout(300)
-    visible = page.locator('[role="option"]:visible')
+    visible = _combobox_menu(page, box, field)
 
     def texts():
         return [t.strip() for t in visible.all_inner_texts()]
     options = texts()
+    unfiltered = list(options)
+    if field and field.get("_answer_cache_key") and field["_answer_cache_key"] != bank_mod.question_key(field["label"], options):
+        field["offered_options"] = options
+        page.keyboard.press("Escape")
+        raise ValueError("offered options differ from the exact cached question")
     opt = bank_mod.match_option(answer, [t for t in options if t], synonyms)
     if opt is None and len(options) > 15 and answer != bank_mod.DECLINE_MARK:  # a long list: search it
-        page.keyboard.type(str(answer)[:40])
+        search = field.get("_phone_country_name", answer) if field else answer
+        page.keyboard.type(str(search)[:40])
         page.wait_for_timeout(800)
         options = texts()
         opt = bank_mod.match_option(answer, [t for t in options if t], synonyms)
@@ -476,13 +536,129 @@ def _fill_combobox(page, selector: str, answer, synonyms=None, field=None):
         page.keyboard.press("Escape")
         return "needs_input", None
     visible.nth(options.index(opt)).click()
+    if field and field["type"] == "phone_country_combo":
+        field["_phone_country_choice"] = {"control": field["id"], "label": opt, "options": unfiltered}
     return "filled", opt
+
+
+def _phone_plan(bank: dict):
+    """Only an explicit country and a consistent banked international number can be filled."""
+    answers = bank.get("answers", {})
+    country = answers.get("phone_country")
+    if not isinstance(country, dict):
+        raise ValueError("phone_country needs a banked iso and dial_code")
+    iso, dial = str(country.get("iso", "")).strip().lower(), str(country.get("dial_code", "")).strip()
+    if not re.fullmatch(r"[a-z]{2}", iso) or not re.fullmatch(r"[1-9][0-9]*", dial):
+        raise ValueError("phone_country needs a valid iso and dial_code")
+    phone = str(answers.get("phone", "")).strip()
+    digits = re.sub(r"[^0-9]", "", phone)
+    if not re.fullmatch(r"\+[0-9\s().-]+", phone) or not digits.startswith(dial) or len(digits) <= len(dial):
+        raise ValueError("banked international phone must start with the phone_country dial_code")
+    return iso, dial, digits[len(dial):]
+
+
+ITI_COUNTRY_JS = r"""
+el => {
+  const options = [...el.querySelectorAll('li[data-country-code][data-dial-code]')].map(o => ({
+    iso: o.dataset.countryCode, dial_code: o.dataset.dialCode,
+    label: (o.querySelector('.iti__country-name')?.textContent || '').trim(),
+    selected: o.getAttribute('aria-selected') === 'true'}));
+  const button = el.querySelector('button.iti__selected-country');
+  return {options, selected: options.filter(o => o.selected),
+    button_labels: [button?.title || '', button?.getAttribute('aria-label') || '']};
+}
+"""
+
+
+PHONE_COUNTRY_STATE_JS = r"""
+el => {
+  const country = el.closest('.phone-input__country');
+  const block = el.closest('.phone-input');
+  const menuId = el.getAttribute('aria-controls');
+  const menu = menuId && document.getElementById(menuId);
+  return {
+    values: [...(country?.querySelectorAll('input[type=hidden][name]') || [])]
+      .filter(o => /(?:^|[\[_.-])(?:phone[_-]?)?country(?:[_-]?code)?\]?$/i.test(o.name))
+      .map(o => o.value.trim()).filter(Boolean),
+    selected: [...(menu?.querySelectorAll('[role=option][aria-selected=true]') || [])]
+      .map(o => o.textContent.trim()),
+    countries: [...(block?.querySelectorAll('li[data-country-code][data-dial-code]') || [])]
+      .map(o => ({name: (o.querySelector('.iti__country-name')?.textContent || '').trim(),
+        dial_code: o.dataset.dialCode}))
+  };
+}
+"""
+
+
+def _read_verified_phone_country(page, f: dict) -> str:
+    """Dial-only display is evidence only after an exact click, with an unambiguous country."""
+    control = f.get("country_control", f["id"])
+    proof = f.get("_phone_country_choice")
+    expected = f["_phone_country_label"]
+    if not proof or proof["control"] != control or not _same(proof["label"], expected, "combobox"):
+        raise ValueError("phone country needs an exact verified selection before filling the phone")
+    value = _read_phone_country(page, control=control)
+    state = page.eval_on_selector(f'[data-jb="{control}"]', PHONE_COUNTRY_STATE_JS)
+    normalise = lambda text: " ".join(text.split()).casefold()  # noqa: E731
+    iso, dial = f["_phone_country"]
+    allowed = {normalise(iso), normalise(f["_phone_country_name"])}
+    if any(normalise(v) not in allowed for v in state["values"]) or any(
+            not _same(label, expected, "combobox") for label in state["selected"]):
+        raise ValueError("phone country confirmation disagrees with the bank")
+    if _same(value, expected, "combobox"):
+        return value
+    labels = proof["options"] + [f"{o['name']} +{o['dial_code']}" for o in state["countries"]]
+    same_dial = {normalise(label) for label in labels if re.search(r"\+" + re.escape(dial) + r"(?![0-9])", label)}
+    confirmed = bool(state["values"] or state["selected"])
+    if value == f"+{dial}" and (same_dial == {normalise(expected)} or confirmed):
+        # Retain the selected country in the review record: US and Canada both display +1.
+        return proof["label"]
+    raise ValueError("phone country display is ambiguous or does not match the bank")
+
+
+def _read_phone_country(page, widget: str = "", control: str = "") -> str:
+    if control:
+        return page.eval_on_selector(f'[data-jb="{control}"]', COMBOBOX_VALUE_JS)
+    state = page.eval_on_selector(f'[data-jb="{widget}"]', ITI_COUNTRY_JS)
+    named = [o for o in state["options"] if o["label"] and any(
+        re.search(r"(?<!\w)" + re.escape(o["label"]) + r"(?!\w)", label, re.I)
+        for label in state["button_labels"])]
+    selected = state["selected"]
+    if len(selected) > 1 or len(named) > 1 or (selected and named and
+            (selected[0]["iso"], selected[0]["dial_code"]) != (named[0]["iso"], named[0]["dial_code"])):
+        raise ValueError("phone country selection and button label disagree")
+    choice = selected or named
+    return f"{choice[0]['iso']} +{choice[0]['dial_code']}" if choice else ""
 
 
 def _fill_field(page, f: dict, answer, synonyms=None):
     """Fill one field; returns (outcome, answer as it should read back)."""
     sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
     t = f["type"]
+    if t == "phone_country_combo":
+        outcome, value = _fill_combobox(page, sel(f["id"]), answer, field=f)
+        return ("filled", _read_verified_phone_country(page, f)) if outcome == "filled" else (outcome, value)
+    if t == "iti_country":
+        iso, dial = f["_phone_country"]
+        options = [o for o in f["options"] if o["iso"] == iso and o["dial_code"] == dial]
+        if len(options) != 1:
+            return "needs_input", None
+        page.click(sel(f["id"]))
+        target = page.locator(sel(options[0]["id"]))
+        if not target.is_visible():
+            search = page.locator(sel(f["widget"]) + ' .iti__search-input')
+            if search.count() != 1 or not options[0]["label"]:
+                return "needs_input", None
+            search.fill(options[0]["label"])
+        target.click()
+        return "filled", str(answer)
+    if t == "iti_phone":
+        if f.get("country_control"):
+            _read_verified_phone_country(page, f)
+        elif not _same(_read_phone_country(page, f.get("widget", "")), f["_phone_country_label"], "combobox"):
+            raise ValueError("phone country needs verification before filling the phone")
+        page.fill(sel(f["id"]), str(answer))
+        return "filled", str(answer)
     if t == "file":
         page.set_input_files(sel(f["id"]), answer)
         return "filled", os.path.basename(answer)
@@ -533,6 +709,16 @@ def _read_value(page, f: dict, expect=None) -> str:
     """What the field holds now, as the user would see it ("" for empty or unchecked)."""
     sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
     t = f["type"]
+    if t == "iti_country":
+        return _read_phone_country(page, f["widget"])
+    if t == "phone_country_combo":
+        return _read_verified_phone_country(page, f)
+    if t == "iti_phone":
+        if f.get("country_control"):
+            _read_verified_phone_country(page, f)
+        elif not _same(_read_phone_country(page, f.get("widget", "")), f["_phone_country_label"], "combobox"):
+            raise ValueError("phone country does not match phone_country in the bank")
+        return page.input_value(sel(f["id"])).strip()
     if t == "file":
         # some ATSs (Greenhouse) swap the input for a file chip after an upload
         name = (f.get("name") or "").replace('"', "")
@@ -576,12 +762,12 @@ def _clear_field(page, f: dict):
             page.select_option(sel(f["id"]), value="")
     elif t == "file":
         page.set_input_files(sel(f["id"]), [])
-    elif t == "combobox":
+    elif t in ("combobox", "phone_country_combo"):
         page.focus(sel(f["id"]))
         page.fill(sel(f["id"]), "")
         page.keyboard.press("Backspace")
         page.keyboard.press("Escape")
-    elif t not in ("radio", "buttons", "password"):
+    elif t not in ("radio", "buttons", "password", "iti_country"):
         page.fill(sel(f["id"]), "")
 
 
@@ -601,12 +787,17 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     back as intended, or a prefill on a field the bank cannot answer that cannot be cleared, or any
     prefill on a required one, becomes needs_input.
     """
-    log, seen = [], set()
+    log, seen, country_choices = [], set(), {}
     for _ in range(3):  # filling can reveal more questions (conditional fields): answer those too
         new = [f for f in page.evaluate(EXTRACT_JS) if _fid(f) not in seen]
         for f in new:
             seen.add(_fid(f))
-            log.append(_process_field(page, f, bank, cover_note, resume_path))
+            if f.get("country_control") in country_choices:
+                f["_phone_country_choice"] = country_choices[f["country_control"]]
+            entry = _process_field(page, f, bank, cover_note, resume_path)
+            log.append(entry)
+            if f["type"] == "phone_country_combo" and entry["outcome"] == "filled":
+                country_choices[f["id"]] = f["_phone_country_choice"]
         if not new:
             break
         # let change/blur handlers run before looking again
@@ -626,6 +817,10 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         fresh = current.get(_fid(f), f if f["type"] == "file" else None)
         changed = fresh is None or any(f.get(k) != fresh.get(k) for k in
                                       ("type", "label", "required", "options", "option_items"))
+        if fresh is not None and "_phone_country" in f:
+            for key in ("_phone_country", "_phone_country_label", "_phone_country_name", "_phone_country_choice"):
+                if key in f:
+                    fresh[key] = f[key]
         try:
             now = _read_value(page, fresh, expected if f["type"] == "file" else None) if fresh else None
         except Exception:  # noqa: BLE001
@@ -638,6 +833,14 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         if now is None or not _same(now, expected or "", f["type"]):
             e["outcome"] = "needs_input"
             e["source"] = f"{e['source']}; changed to '{(now or '')[:60]}' after the form settled"
+        if e["outcome"] == "needs_input" and fresh:
+            try:
+                e["options"] = _field_options(page, fresh)
+                e["question"] = fresh.get("label") or e["question"]
+                e["cache_key"] = bank_mod.question_key(e["question"], e["options"])
+            except Exception as error:  # noqa: BLE001
+                e["cache_key"] = None
+                e["source"] += f"; could not read offered options: {str(error).splitlines()[0][:80]}"
     return log
 
 
@@ -645,11 +848,14 @@ def _fid(f: dict) -> str:
     return f.get("id") or (f.get("options") or [{}])[0].get("id", "")
 
 
-OPTION_TYPES = ("select", "radio", "buttons", "checkbox", "checkbox_single", "combobox")
+OPTION_TYPES = ("select", "radio", "buttons", "checkbox", "checkbox_single", "combobox", "phone_country_combo")
 
 
 def _same(value: str, expected: str, field_type: str) -> bool:
     """Exact (trimmed) for typed text; case and spacing ignored only for option labels."""
+    if field_type == "iti_phone":
+        return bool(re.fullmatch(r"[0-9\s().-]+", value)) and \
+            re.sub(r"[^0-9]", "", value) == re.sub(r"[^0-9]", "", str(expected))
     if field_type in OPTION_TYPES:
         return " ".join(value.split()).lower() == " ".join(str(expected).split()).lower()
     return value.strip() == str(expected).strip()
@@ -660,10 +866,34 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
     if f["type"] == "file" and bank_mod.fold(question) in ("attach", "upload", "choose file", "browse", "select file"):
         question = f"{f.get('name') or 'file'} (file upload)"
     entry = {"question": question, "type": f["type"], "required": bool(f.get("required")), "answer": None, "source": None}
+    try:
+        labels = _field_options(page, f)
+    except Exception as error:  # noqa: BLE001
+        entry.update(outcome="needs_input", options=[], cache_key=None,
+                     source=f"could not read offered options: {str(error).splitlines()[0][:80]}")
+        return entry
+    entry.update(options=labels, cache_key=bank_mod.question_key(question, labels))
     if f["type"] == "password":
         entry.update(outcome="needs_input", source="login wall")
         return entry
-    if f["type"] == "file":
+    if f["type"] in ("iti_country", "iti_phone", "phone_country_combo"):
+        try:
+            iso, dial, national = _phone_plan(bank)
+            country_label = f"{iso} +{dial}"
+            if f["type"] == "phone_country_combo" or f.get("country_control"):
+                name = bank["answers"]["phone_country"].get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("phone_country needs a banked country name for the phone combobox")
+                f["_phone_country_name"] = " ".join(name.split())
+                country_label = f"{f['_phone_country_name']} +{dial}"
+        except ValueError as e:
+            entry.update(outcome="needs_input", source=str(e))
+            return entry
+        f["_phone_country"] = (iso, dial)
+        f["_phone_country_label"] = country_label
+        answer = national if f["type"] == "iti_phone" else country_label
+        source = "bank:phone+phone_country" if f["type"] == "iti_phone" else "bank:phone_country"
+    elif f["type"] == "file":
         key, _ = bank_mod.classify(question)
         if key == "resume" or re.search(r"resume|\bcv\b|curr", (f.get("name") or "") + " " + question, re.I):
             answer, source = (resume_path, "config:resume_path") if resume_path and os.path.exists(resume_path) \
@@ -671,9 +901,10 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         else:
             answer, source = None, "file upload not in the bank"
     else:
-        labels = f.get("options") if f["type"] == "select" else [o["label"] for o in f.get("options") or []]
         answer, source = bank_mod.resolve(question, bank, f["type"], cover_note, labels or None)
     entry["source"] = source
+    if source == "bank:question":
+        f["_answer_cache_key"] = entry["cache_key"]
     intended = None
     if answer is not None:
         try:
@@ -701,7 +932,8 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         entry["outcome"] = "needs_input"
         if value is not None:
             entry["source"] = f"{entry['source']}; reads back '{value[:60]}', not '{str(intended)[:60]}'"
-            if not entry["required"]:  # an optional field we cannot verify is left empty instead
+            if not entry["required"] and f["type"] not in ("iti_country", "iti_phone", "phone_country_combo"):
+                # An optional field we cannot verify is left empty; phone widget mismatches block.
                 try:
                     _clear_field(page, f)
                     value = _read_value(page, f)
@@ -967,6 +1199,41 @@ def run(conn, mode: str = "review", limit: int = 5, settings: dict = None, bank:
         pw.stop()
 
 
-def pending_questions(conn, job_id: int) -> list:
+def pending_questions(conn, job_id: int = None) -> list:
+    if job_id is None:
+        return [question for row in conn.execute("SELECT DISTINCT job_id FROM application_attempts ORDER BY job_id")
+                for question in pending_questions(conn, row[0])]
     last = last_attempt(conn, job_id)
-    return [a for a in (last or {}).get("answers", []) if a["outcome"] == "needs_input"]
+    pending = [a for a in (last or {}).get("answers", []) if a["outcome"] == "needs_input"]
+    return [dict(a, number=n, job_id=job_id) for n, a in enumerate(pending, 1)]
+
+
+def resolve_pending_answer(conn, job_id: int, question_number: int, answer: str, bank_path: str = None) -> dict:
+    pending = pending_questions(conn, job_id)
+    if question_number < 1 or question_number > len(pending):
+        raise ValueError("No pending question with that number; list answers pending again")
+    question = pending[question_number - 1]
+    options, cache_key = question["options"], question["cache_key"]
+    if options is None or not cache_key or cache_key != bank_mod.question_key(question["question"], options):
+        raise ValueError("Refill this job to record its current options and cache key first")
+    if question["field_type"] in ("password", "file", "form", "iti_phone", "iti_country", "phone_country_combo"):
+        raise ValueError("This field needs its configured bank entry or manual form action")
+    value = str(answer).strip()
+    if not value:
+        raise ValueError("An answer is required")
+    if options:
+        if value.isdigit():
+            index = int(value) - 1
+            if not 0 <= index < len(options):
+                raise ValueError("Option number is out of range")
+            value = options[index]
+        else:
+            value = bank_mod.match_option(value, options)
+            if value is None:
+                raise ValueError("Choose an offered option number or its exact label")
+    elif question["field_type"] in ("combobox", "select", "radio", "buttons", "checkbox", "checkbox_single"):
+        raise ValueError("Refill this job to read the offered options before answering")
+    bank = bank_mod.load_bank(bank_path)
+    bank["questions"][cache_key] = value
+    bank_mod.save_bank(bank, bank_path)
+    return {"job_id": job_id, "number": question_number, "question": question["question"], "answer": value, "cache_key": cache_key}

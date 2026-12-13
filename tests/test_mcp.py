@@ -132,6 +132,23 @@ def test_auto_apply_tools():
     assert "Invalid" not in server.update_job_status(job_id, "needs_input")
 
 
+def test_apply_set_answer_resolves_recorded_pending_question():
+    import answers
+    import auto_apply
+    out = server.save_job("Engineer", "Pendingco", url="https://example.com/pending")
+    job_id = int(out.split("#")[1].split(":")[0])
+    question = "Are you currently located in the UK? *"
+    fields = [{"question": question, "type": "combobox", "required": True, "outcome": "needs_input",
+               "options": ["Yes", "No"], "cache_key": answers.question_key(question, ["Yes", "No"])}]
+    conn = auto_apply.connect(server.DB_PATH)
+    auto_apply.log_attempt(conn, job_id, "fill", "needs_input", fields=fields)
+    conn.close()
+    report = server._apply_report({"job_id": job_id, "status": "needs_input", "fields": fields})
+    assert "Question 1" in report and "1. Yes" in report and "2. No" in report, report
+    assert "Saved" in server.apply_set_answer("2", job_id=job_id, question_number=1)
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"]) == ("No", "bank:question")
+
+
 if __name__ == "__main__":
     server.scrape_jobs, brazil_scrapers.search_gupy = linkedin, gupy
     for name, fn in list(globals().items()):

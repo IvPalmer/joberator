@@ -315,6 +315,364 @@ def test_strict_option_matching():
     assert A.match_option(A.DECLINE_MARK, ["Male", "Female"]) is None
 
 
+class PhoneWidgetPage:
+    """The widget's UI contract, without requiring Playwright in the project's venv."""
+    def __init__(self, mismatch=False):
+        self.options = [{"id": "br", "label": "Brazil", "iso": "br", "dial_code": "55"},
+                        {"id": "us", "label": "United States", "iso": "us", "dial_code": "1"}]
+        self.fields = [{"type": "iti_country", "label": "Phone country", "id": "country",
+                        "widget": "iti", "required": False, "options": self.options},
+                       {"type": "iti_phone", "label": "Phone", "id": "phone", "widget": "iti", "required": False}]
+        self.values = {"phone": "", "country": ""}
+        self.selected = []
+        self.mismatch = mismatch
+        self.clicked = []
+
+    def evaluate(self, script):
+        if script == AA.EXTRACT_JS:
+            return json.loads(json.dumps(self.fields))
+
+    def eval_on_selector(self, selector, script):
+        return {"options": self.options, "selected": self.selected,
+                "button_labels": [f"{o['label']}: +{o['dial_code']}" for o in self.selected]}
+
+    def locator(self, selector):
+        page = self
+
+        class Locator:
+            def count(self):
+                return 1
+
+            def is_visible(self):
+                return True
+
+            def click(self):
+                page.click(selector)
+
+        return Locator()
+
+    def click(self, selector):
+        target = selector.split('"')[1]
+        self.clicked.append(target)
+        if target != "country":
+            self.selected = [next(o for o in self.options if o["id"] == target)]
+
+    def fill(self, selector, value):
+        target = selector.split('"')[1]
+        self.values[target] = f"({value[:2]}) {value[2:7]}-{value[7:]}" if target == "phone" and value.isdigit() else value
+        if self.mismatch and target == "phone":
+            self.selected = [self.options[1]]
+
+    def input_value(self, selector):
+        return self.values[selector.split('"')[1]]
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def test_iti_phone_selects_banked_country_and_verifies_national_digits():
+    b = bank()
+    b["answers"]["phone_country"] = {"iso": "br", "dial_code": "55"}
+    page = PhoneWidgetPage()
+    fields = AA.fill_page(page, b, "", "")
+    assert all(f["outcome"] == "filled" for f in fields), fields
+    assert fields[0]["answer"] == "br +55", fields
+    assert fields[1]["answer"] == "(11) 90000-0000", fields
+    assert page.clicked == ["country", "br"], page.clicked
+    # Formatting tolerance is confined to the detected telephone widget.
+    assert not AA._same("+55", "", "combobox")
+    assert not AA._same("+55", "11900000000", "iti_phone")
+
+
+def test_iti_phone_requires_country_bank_entry():
+    b = bank()
+    b["answers"].pop("phone_country", None)
+    page = PhoneWidgetPage()
+    fields = AA.fill_page(page, b, "", "")
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+    assert all("phone_country" in f["source"] for f in fields), fields
+    assert not page.clicked and not page.values["phone"]
+
+
+def test_iti_phone_requires_consistent_international_dial_code():
+    b = bank()
+    b["answers"]["phone_country"] = {"iso": "br", "dial_code": "1"}
+    page = PhoneWidgetPage()
+    fields = AA.fill_page(page, b, "", "")
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+    assert not page.clicked and not page.values["phone"]
+
+
+def test_iti_phone_rechecks_country_after_filling():
+    b = bank()
+    b["answers"]["phone_country"] = {"iso": "br", "dial_code": "55"}
+    fields = AA.fill_page(PhoneWidgetPage(mismatch=True), b, "", "")
+    assert fields[0]["outcome"] == "needs_input", fields
+    assert fields[1]["outcome"] == "needs_input", fields
+
+
+def test_iti_country_readback_needs_country_evidence():
+    page = PhoneWidgetPage()
+    state = {"options": page.options, "selected": [], "button_labels": ["+55", "Select country"]}
+    page.eval_on_selector = lambda selector, script: state
+    assert AA._read_phone_country(page, "iti") == ""  # a dial code alone proves no country
+    state["button_labels"] = ["Brazil: +55"]
+    assert AA._read_phone_country(page, "iti") == "br +55"
+    state["selected"] = [page.options[1]]
+    try:
+        AA._read_phone_country(page, "iti")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a US selection with a Brazil button label must be rejected")
+
+
+class ReactPhonePage:
+    """A visible country combobox paired with a phone and an unusable hidden iti button."""
+    def __init__(self, options=None, mismatch=False, dial_only=False, hidden_country=""):
+        self.fields = [{"type": "phone_country_combo", "label": "Country", "id": "country",
+                        "phone_block": "block", "required": False},
+                       {"type": "iti_phone", "label": "Phone", "id": "phone", "required": False,
+                        "country_control": "country"}]
+        self.options = options if options is not None else ["Brazil +1", "Portugal +351", "Brazil +55"]
+        self.country = ""
+        self.phone = ""
+        self.search = ""
+        self.mismatch = mismatch
+        self.dial_only = dial_only
+        self.hidden_country = hidden_country
+        self.typed = []
+        self.picked = []
+        self.keyboard = self
+
+    def evaluate(self, script):
+        if script == AA.EXTRACT_JS:
+            return json.loads(json.dumps(self.fields))
+
+    def eval_on_selector(self, selector, script):
+        if script == AA.COMBOBOX_VALUE_JS:
+            return self.country
+        return {"values": [self.hidden_country] if self.hidden_country else [], "selected": [], "countries": []}
+
+    def press(self, key):
+        pass
+
+    def type(self, text):
+        self.search = text
+
+    def locator(self, selector):
+        page = self
+
+        class Locator:
+            def focus(self):
+                pass
+
+            def get_attribute(self, name):
+                return "country-menu" if name == "aria-controls" else None
+
+            def all_inner_texts(self):
+                return [o for o in page.options if page.search.lower() in o.lower()]
+
+            def nth(self, index):
+                self.index = index
+                return self
+
+            def click(self):
+                label = self.all_inner_texts()[self.index]
+                page.country = "+" + label.rsplit("+", 1)[1] if page.dial_only else label
+                page.picked.append(label)
+                page.search = ""
+
+            def fill(self, text):
+                page.search = text
+
+        return Locator()
+
+    def fill(self, selector, value):
+        assert selector == '[data-jb="phone"]', selector
+        self.typed.append(value)
+        self.phone = f"({value[:2]}) {value[2:7]}-{value[7:]}"
+        if self.mismatch:
+            self.country = "Portugal +351"
+
+    def input_value(self, selector):
+        return self.phone
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def react_phone_bank():
+    b = bank()
+    b["answers"]["country"] = "Portugal"  # residence must never answer the phone-country control
+    b["answers"]["phone_country"] = {"iso": "br", "name": "Brazil", "dial_code": "55"}
+    return b
+
+
+def test_react_phone_country_uses_exact_banked_name_and_dial_code():
+    page = ReactPhonePage()
+    fields = AA.fill_page(page, react_phone_bank(), "", "")
+    assert all(f["outcome"] == "filled" for f in fields), fields
+    assert fields[0]["answer"] == "Brazil +55" and fields[0]["source"] == "bank:phone_country", fields
+    assert fields[1]["answer"] == "(11) 90000-0000", fields
+    assert page.picked == ["Brazil +55"], page.picked
+
+
+def test_react_phone_country_rejects_missing_or_inexact_bank_data():
+    for case in ("missing", "missing_name", "inconsistent", "wrong_name", "wrong_dial", "qualified", "duplicate"):
+        b = react_phone_bank()
+        if case == "missing":
+            b["answers"].pop("phone_country")
+        elif case == "missing_name":
+            b["answers"]["phone_country"].pop("name")
+        elif case == "inconsistent":
+            b["answers"]["phone_country"]["dial_code"] = "1"
+        options = {"wrong_name": ["Brazil (other) +55"], "wrong_dial": ["Brazil +1"],
+                   "qualified": ["Brazil +55 (residents only)"], "duplicate": ["Brazil +55", "Brazil +55"]}.get(case)
+        page = ReactPhonePage(options)
+        fields = AA.fill_page(page, b, "", "")
+        assert all(f["outcome"] == "needs_input" for f in fields), (case, fields)
+        assert not page.picked and not page.phone, (case, page.picked, page.phone)
+
+
+def test_react_phone_country_is_rechecked_after_phone_input():
+    fields = AA.fill_page(ReactPhonePage(mismatch=True), react_phone_bank(), "", "")
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+
+
+def test_react_phone_country_accepts_unique_dial_readback_and_types_phone_text():
+    page = ReactPhonePage(dial_only=True)
+    fields = AA.fill_page(page, react_phone_bank(), "", "")
+    assert all(f["outcome"] == "filled" for f in fields), fields
+    assert page.country == "+55" and fields[0]["answer"] == "Brazil +55", fields
+    assert fields[1]["answer"] == "(11) 90000-0000", fields
+    assert page.picked == ["Brazil +55"] and page.typed == ["11900000000"]
+    assert not AA._same("+55", "Brazil +55", "combobox")  # no generic exemption
+
+
+def test_react_phone_country_shared_dial_requires_confirming_country_state():
+    b = react_phone_bank()
+    b["answers"]["phone"] = "+1 202 555 0100"
+    b["answers"]["phone_country"] = {"iso": "us", "name": "United States", "dial_code": "1"}
+    for hidden, accepted in (("", False), ("US", True), ("United States", True), ("CA", False)):
+        page = ReactPhonePage(["United States +1", "Canada +1"], dial_only=True, hidden_country=hidden)
+        fields = AA.fill_page(page, b, "", "")
+        assert all(f["outcome"] == ("filled" if accepted else "needs_input") for f in fields), (hidden, fields)
+        assert page.typed == (["2025550100"] if accepted else []), (hidden, page.typed)
+        if accepted:
+            assert fields[0]["answer"] == "United States +1", fields
+
+
+def test_react_phone_country_rechecks_hidden_confirmation_after_phone_fill():
+    page = ReactPhonePage(["United States +1", "Canada +1"], dial_only=True, hidden_country="US")
+    b = react_phone_bank()
+    b["answers"]["phone"] = "+1 202 555 0100"
+    b["answers"]["phone_country"] = {"iso": "us", "name": "United States", "dial_code": "1"}
+    original_fill = page.fill
+
+    def fill(selector, value):
+        original_fill(selector, value)
+        page.hidden_country = "CA"
+
+    page.fill = fill
+    fields = AA.fill_page(page, b, "", "")
+    assert page.typed == ["2025550100"], fields
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+
+
+class HumanAnswerPage(ReactPhonePage):
+    def __init__(self, question="Are you currently located in the UK? *"):
+        super().__init__(["Yes", "No"])
+        self.fields = [{"id": "question", "type": "combobox", "label": question, "required": True}]
+        self.presses = []
+
+    def press(self, key):
+        self.presses.append(key)
+
+
+def test_pending_answer_cli_closes_the_react_select_loop():
+    import subprocess
+    page = HumanAnswerPage()
+    fields = AA.fill_page(page, bank(), "", "")
+    assert fields[0]["outcome"] == "needs_input", fields
+    assert fields[0]["options"] == ["Yes", "No"] and fields[0]["cache_key"] == A.question_key(page.fields[0]["label"], ["Yes", "No"]), fields
+    assert not page.picked and "Escape" in page.presses
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=fields)
+    row = AA.pending_questions(conn, job)[0]
+    assert row["number"] == 1 and row["options"] == ["Yes", "No"] and row["cache_key"] == fields[0]["cache_key"], row
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    cli = [sys.executable, os.path.join(ROOT, "scripts", "apply.py"), "--db", db, "answers"]
+    for suffix in (["pending", str(job)], ["pending"]):
+        result = subprocess.run(cli + suffix, text=True, capture_output=True)
+        assert result.returncode == 0 and "combobox" in result.stdout and "1. Yes" in result.stdout and "2. No" in result.stdout, result
+    invalid = subprocess.run(cli + ["resolve", str(job), "1", "3"], text=True, capture_output=True)
+    assert invalid.returncode != 0
+    result = subprocess.run(cli + ["resolve", str(job), "1", "2"], text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    saved = A.load_bank()
+    assert saved["questions"][row["cache_key"]] == "No", saved
+    # Required-star whitespace and option order do not prevent the next cache lookup.
+    refill = HumanAnswerPage("Are you currently located in the UK?*")
+    refill.options.reverse()
+    filled = AA.fill_page(refill, saved, "", "")
+    assert filled[0]["outcome"] == "filled" and filled[0]["source"] == "bank:question" and filled[0]["answer"] == "No", filled
+    refill.options = ["Yes, with restrictions", "No"]
+    assert AA.fill_page(refill, saved, "", "")[0]["outcome"] == "needs_input"
+
+
+def test_pending_answers_support_free_text_and_legacy_schema():
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE application_answers (id INTEGER PRIMARY KEY, attempt_id INTEGER, job_id INTEGER, question TEXT, field_type TEXT, required INTEGER, answer TEXT, source TEXT, outcome TEXT)")
+    AA.ensure_apply_schema(conn)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(application_answers)")}
+    assert {"options", "cache_key"} <= columns, columns
+    question = "What is your favourite compiler?*"
+    key = A.question_key(question)
+    AA.log_attempt(conn, 42, "fill", "needs_input", fields=[{"question": question, "type": "text", "required": True,
+                    "outcome": "needs_input", "options": [], "cache_key": key}])
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    AA.resolve_pending_answer(conn, 42, 1, "Example Compiler", bank_path=path)
+    assert A.resolve(question.rstrip("*"), A.load_bank(path)) == ("Example Compiler", "bank:question")
+    attempt = AA.log_attempt(conn, 43, "fill", "needs_input")
+    conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, outcome) VALUES (?, 43, 'Legacy question', 'combobox', 'needs_input')", (attempt,))
+    conn.commit()
+    before = A.load_bank(path)
+    try:
+        AA.resolve_pending_answer(conn, 43, 1, "No", bank_path=path)
+    except ValueError as error:
+        assert "Refill" in str(error)
+    else:
+        raise AssertionError("legacy records without an option set must not authorize an answer")
+    assert A.load_bank(path) == before
+
+
+def test_question_cache_removes_only_trailing_required_marks():
+    assert A.question_key("A question? *  ", ["Yes", "No"]) == A.question_key("A question?", ["No", "Yes"])
+    assert A.question_key("What is 2*3?") != A.question_key("What is 2 3?")
+
+
+def test_cached_answer_stops_if_options_change_between_probe_and_selection():
+    class ChangingOptions(HumanAnswerPage):
+        opens = 0
+
+        def press(self, key):
+            super().press(key)
+            if key == "ArrowDown":
+                self.opens += 1
+                if self.opens == 2:
+                    self.options = ["Yes, with restrictions", "No"]
+
+    page = ChangingOptions()
+    b = bank()
+    A.set_answer(b, "No", question=page.fields[0]["label"], options=["Yes", "No"])
+    fields = AA.fill_page(page, b, "", "")
+    assert fields[0]["outcome"] == "needs_input" and not page.picked, fields
+
+
 # --- queue, routing, report ----------------------------------------------------------------------
 
 def test_queue_needs_eligible_score_and_checked_prep():
@@ -456,6 +814,59 @@ def browser_tests(settings, base):
 
     def status(conn, j):
         return conn.execute("SELECT status FROM jobs WHERE id = ?", (j,)).fetchone()[0]
+
+    conn = new_db()
+    j = job(conn, "gh-human-answers")
+    r = AA.fill_job(conn, j, "review", settings, bank())
+    assert r["status"] == "needs_input", r
+    pending = AA.pending_questions(conn, j)
+    assert len(pending) == 1 and pending[0]["options"] == ["Yes", "No"] and pending[0]["cache_key"], pending
+    answer_path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    AA.resolve_pending_answer(conn, j, 1, "2", bank_path=answer_path)
+    r = AA.fill_job(conn, j, "review", settings, A.load_bank(answer_path))
+    assert r["status"] == "ready_to_submit" and r["fields"][0]["source"] == "bank:question" and r["fields"][0]["answer"] == "No", r
+
+    for case in ("correct", "missing", "missing_name", "wrong_name", "wrong_dial", "qualified", "duplicate", "mismatch",
+                 "shared", "shared_confirmed", "shared_wrong"):
+        conn = new_db()
+        phone_bank = react_phone_bank()
+        if case == "missing":
+            phone_bank["answers"].pop("phone_country")
+        elif case == "missing_name":
+            phone_bank["answers"]["phone_country"].pop("name")
+        elif case.startswith("shared"):
+            phone_bank["answers"]["phone"] = "+1 202 555 0100"
+            phone_bank["answers"]["phone_country"] = {"iso": "us", "name": "United States", "dial_code": "1"}
+        j = job(conn, "gh-phone-react", f"{base}/gh-phone-react.html?mode={case}")
+        r = AA.fill_job(conn, j, "review", settings, phone_bank)
+        f = by_q(r)
+        assert set(f) == {"Country", "Phone"}, f  # the hidden iti must not become another field
+        if case in ("correct", "shared_confirmed"):
+            assert r["status"] == "ready_to_submit", r
+            assert f["Country"]["answer"] == ("Brazil +55" if case == "correct" else "United States +1") and f["Country"]["source"] == "bank:phone_country", f
+            assert f["Phone"]["answer"].replace("(", "").replace(")", "").replace(" ", "").replace("-", "") == ("11900000000" if case == "correct" else "2025550100"), f
+        else:
+            assert r["status"] == "needs_input", r
+            assert all(e["outcome"] == "needs_input" for e in f.values()), f
+
+    for case in ("correct", "search", "missing", "inconsistent", "mismatch"):
+        conn = new_db()
+        phone_bank = bank()
+        phone_bank["answers"]["phone_country"] = {"iso": "br", "dial_code": "55"}
+        if case == "missing":
+            phone_bank["answers"].pop("phone_country")
+        elif case == "inconsistent":
+            phone_bank["answers"]["phone_country"]["dial_code"] = "1"
+        j = job(conn, "gh-phone-widget", f"{base}/gh-phone-widget.html?mode={case}")
+        r = AA.fill_job(conn, j, "review", settings, phone_bank)
+        f = by_q(r)
+        if case in ("correct", "search"):
+            assert r["status"] == "ready_to_submit", r
+            assert f["Phone country"]["outcome"] == "filled" and f["Phone country"]["answer"] == "br +55", f
+            assert f["Phone"]["outcome"] == "filled" and f["Phone"]["answer"] == "(11) 90000-0000", f
+        else:
+            assert r["status"] == "needs_input", r
+            assert f["Phone country"]["outcome"] == "needs_input", f
 
     # Changing any part of an existing option set must block auto-submit, even if unselected.
     dynamic_bank = bank()

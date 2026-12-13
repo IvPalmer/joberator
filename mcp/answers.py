@@ -129,7 +129,7 @@ def question_key(question: str, options=None) -> str:
     def normalise(text):
         return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
 
-    q = normalise(re.sub(r"[*✱]", " ", question or ""))
+    q = normalise(re.sub(r"\s*[*✱]+\s*$", "", question or ""))
     return "v2:" + json.dumps([q, sorted(normalise(o) for o in options) if options else None],
                               ensure_ascii=False)
 

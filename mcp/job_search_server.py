@@ -1194,10 +1194,16 @@ def _apply_report(r: dict) -> str:
     lines = [f"Job #{r['job_id']}: **{r['status']}** - {r.get('reason', '')}"]
     if r.get("url"):
         lines.append(f"Form ({r.get('ats') or '?'}): {r['url']}")
+    pending_number = 0
     for f in r.get("fields", []):
         req = " (required)" if f["required"] else ""
         lines.append(f"- [{f['outcome']}] {f['question']}{req}: {f.get('answer') if f.get('answer') is not None else ''}"
                      f" ({f.get('source')})")
+        if f["outcome"] == "needs_input":
+            pending_number += 1
+            lines.append(f"  Question {pending_number} ({f['type']}):")
+            lines += [f"    {n}. {label}" for n, label in enumerate(f.get("options") or [], 1)]
+            lines.append(f"  Resolve with apply_set_answer(job_id={r['job_id']}, question_number={pending_number}, answer=...)")
     if r.get("screenshot"):
         lines.append(f"Screenshot: {r['screenshot']}")
     return "\n".join(lines)
@@ -1250,7 +1256,8 @@ def apply_submit(job_id: int) -> str:
 
 
 @mcp.tool()
-def apply_set_answer(answer: str, key: str = "", question: str = "", options: str = "") -> str:
+def apply_set_answer(answer: str, key: str = "", question: str = "", options: str = "",
+                     job_id: int = 0, question_number: int = 0) -> str:
     """Store the user's own answer in the answer bank (~/.joberator/answers.json).
 
     Args:
@@ -1258,8 +1265,19 @@ def apply_set_answer(answer: str, key: str = "", question: str = "", options: st
         key: A canonical key (e.g. notice_period, how_did_you_hear, privacy_consent)
         question: Or the exact form question it answers
         options: The question's offered options separated by | (keys the answer to that option set)
+        job_id: Or resolve this job's recorded pending question, with question_number
+        question_number: Its numbered needs_input question from apply_fill; answer can be an option number or free text
     """
     import answers
+    if job_id or question_number:
+        if job_id <= 0 or question_number <= 0 or key or question or options:
+            return "Pass a positive job_id and question_number without a key, question or options."
+        import auto_apply
+        try:
+            result = _with_db(auto_apply.resolve_pending_answer, job_id, question_number, answer)
+        except ValueError as error:
+            return f"Cannot save answer: {error}"
+        return f"Saved question {question_number} for #{job_id}: {result['answer']}; refill to verify."
     if not (key or question):
         return "Pass a key or the exact question."
     bank = answers.load_bank()

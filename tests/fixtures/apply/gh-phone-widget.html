@@ -1,0 +1,43 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Phone fixture</title><style>.iti__hide { display:none } button { min-width:40px; min-height:24px }</style></head><body><form id="application_form" onsubmit="return false"><div class="phone-input__phone"><div class="text-input-wrapper"><div class="input-wrapper"><label id="phone-label" for="phone" class="label label">Phone</label><div class="iti iti--allow-dropdown iti--show-flags iti--inline-dropdown"><div class="iti__country-container" style="left: 0px;"><button type="button" class="iti__selected-country" aria-expanded="false" aria-label="Select country" aria-haspopup="dialog" aria-controls="iti-0__dropdown-content" title="Select country"><div class="iti__selected-country-primary"><div class="iti__flag iti__globe"></div><div class="iti__arrow" aria-hidden="true"></div></div></button><div id="iti-0__dropdown-content" class="iti__dropdown-content iti__hide " role="dialog" aria-modal="true"><div class="iti__search-input-wrapper"><span class="iti__search-icon" aria-hidden="true">
+            <svg class="iti__search-icon-svg" width="14" height="14" viewBox="0 0 24 24" focusable="false" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg></span><input id="iti-0__search-input" type="search" class="iti__search-input" placeholder="Search" role="combobox" aria-expanded="true" aria-label="Search" aria-controls="iti-0__country-listbox" aria-autocomplete="list" autocomplete="off"><button type="button" class="iti__search-clear iti__hide" aria-label="Clear search" tabindex="-1">
+            <svg class="iti__search-clear-svg" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <mask id="iti-0-clear-mask" maskUnits="userSpaceOnUse">
+                <rect width="16" height="16" fill="white"></rect>
+                <path d="M5.2 5.2 L10.8 10.8 M10.8 5.2 L5.2 10.8" stroke="black" stroke-linecap="round" class="iti__search-clear-x"></path>
+              </mask>
+              <circle cx="8" cy="8" r="8" class="iti__search-clear-bg" mask="url(#iti-0-clear-mask)"></circle>
+            </svg></button></div><span class="iti__a11y-text">244 results found</span><div class="iti__no-results iti__hide" aria-hidden="true">No results found</div><ul class="iti__country-list" id="iti-0__country-listbox" role="listbox" aria-label="List of countries"><li id="iti-0__item-af" class="iti__country iti__highlight" tabindex="-1" role="option" data-dial-code="93" data-country-code="af" aria-selected="false"><div class="iti__flag iti__af"></div><span class="iti__country-name">Afghanistan</span><span class="iti__dial-code" dir="ltr">+93</span></li><li id="iti-0__item-br" class="iti__country " tabindex="-1" role="option" data-dial-code="55" data-country-code="br" aria-selected="false"><div class="iti__flag iti__br"></div><span class="iti__country-name">Brazil</span><span class="iti__dial-code" dir="ltr">+55</span></li><li id="iti-0__item-pt" class="iti__country " tabindex="-1" role="option" data-dial-code="351" data-country-code="pt" aria-selected="false"><div class="iti__flag iti__pt"></div><span class="iti__country-name">Portugal</span><span class="iti__dial-code" dir="ltr">+351</span></li><li id="iti-0__item-us" class="iti__country " tabindex="-1" role="option" data-dial-code="1" data-country-code="us" aria-selected="false"><div class="iti__flag iti__us"></div><span class="iti__country-name">United States</span><span class="iti__dial-code" dir="ltr">+1</span></li></ul></div></div><input id="phone" class="input input__single-line iti__tel-input" aria-label="Phone" aria-describedby="phone-description phone-error phone-help" aria-invalid="false" aria-errormessage="phone-error" aria-required="false" type="tel" maxlength="255" value="" dir="ltr" autocomplete="off" data-intl-tel-input-id="0" style="padding-left: 6px;"></div></div></div></div><button type="submit">Submit Application</button></form>
+<script>
+const widget = document.querySelector('.iti');
+const button = widget.querySelector('.iti__selected-country');
+const dropdown = widget.querySelector('.iti__dropdown-content');
+const search = widget.querySelector('.iti__search-input');
+const phone = widget.querySelector('input[type=tel]');
+const mode = new URLSearchParams(location.search).get('mode');
+const countries = [...widget.querySelectorAll('li[data-country-code]')];
+button.addEventListener('click', () => {
+  dropdown.classList.remove('iti__hide'); button.setAttribute('aria-expanded', 'true');
+  if (mode === 'search' && !search.value) countries.forEach(li => li.hidden = true);
+});
+search.addEventListener('input', () => countries.forEach(li => {
+  li.hidden = !li.querySelector('.iti__country-name').textContent.toLowerCase().includes(search.value.toLowerCase());
+}));
+function select(li) {
+  countries.forEach(o => o.setAttribute('aria-selected', String(o === li)));
+  const label = li.querySelector('.iti__country-name').textContent + ': +' + li.dataset.dialCode;
+  button.title = label; button.setAttribute('aria-label', label);
+  button.querySelector('.iti__flag').className = 'iti__flag iti__' + li.dataset.countryCode;
+  dropdown.classList.add('iti__hide'); button.setAttribute('aria-expanded', 'false');
+}
+countries.forEach(li => li.addEventListener('click', () => select(li)));
+phone.addEventListener('input', () => {
+  const digits = phone.value.replace(/[^0-9]/g, '');
+  if (phone.value.startsWith('+55')) select(countries.find(li => li.dataset.countryCode === 'br'));
+  if (/^[0-9]{11}$/.test(digits)) phone.value = '(' + digits.slice(0, 2) + ') ' + digits.slice(2, 7) + '-' + digits.slice(7);
+  if (mode === 'mismatch') select(countries.find(li => li.dataset.countryCode === 'us'));
+});
+</script>
+</body></html>

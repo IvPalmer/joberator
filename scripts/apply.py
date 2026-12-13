@@ -7,6 +7,8 @@
     python scripts/apply.py run --mode auto --limit 5  # submits only clean forms, under the daily cap
     python scripts/apply.py status 12                  # last attempt: answers, sources, screenshot
     python scripts/apply.py answers list
+    python scripts/apply.py answers pending 12
+    python scripts/apply.py answers resolve 12 1 2   # question 1, offered option 2
     python scripts/apply.py answers set notice_period "2 weeks"
     python scripts/apply.py answers set --question "How did you hear about us?" "LinkedIn"
 
@@ -53,6 +55,12 @@ def main(argv=None):
     a = sub.add_parser("answers")
     asub = a.add_subparsers(dest="acmd", required=True)
     asub.add_parser("list")
+    pending = asub.add_parser("pending")
+    pending.add_argument("job_id", type=int, nargs="?")
+    resolve = asub.add_parser("resolve")
+    resolve.add_argument("job_id", type=int)
+    resolve.add_argument("question_number", type=int)
+    resolve.add_argument("answer", nargs="+")
     s = asub.add_parser("set")
     s.add_argument("--question", help="store the answer for this exact question")
     s.add_argument("--options", help="the question's offered options, separated by |")
@@ -60,6 +68,30 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "answers":
+        if args.acmd in ("pending", "resolve"):
+            conn = auto_apply.connect(args.db)
+            try:
+                if args.acmd == "pending":
+                    questions = auto_apply.pending_questions(conn, args.job_id)
+                    for question in questions:
+                        print(f"Job #{question['job_id']} Question {question['number']}: {question['question']} ({question['field_type']})")
+                        for n, label in enumerate(question["options"] or [], 1):
+                            print(f"  {n}. {label}")
+                        if not question["cache_key"]:
+                            print("  Refill to record the current options and cache key")
+                        elif not question["options"]:
+                            print("  Free text or configured bank entry required")
+                    if not questions:
+                        print("No pending questions")
+                else:
+                    result = auto_apply.resolve_pending_answer(conn, args.job_id, args.question_number, " ".join(args.answer))
+                    print(f"Saved question {result['number']} for #{args.job_id}: {result['answer']}; refill to verify")
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+            finally:
+                conn.close()
+            return 0
         bank = bank_mod.load_bank()
         if args.acmd == "list":
             print(json.dumps(bank, indent=2, ensure_ascii=False))
