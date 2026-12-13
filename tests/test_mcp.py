@@ -117,6 +117,21 @@ def test_employer_boards_report_failures():
         employer_sources.fetch = real
 
 
+def test_auto_apply_tools():
+    import answers
+    out = server.save_job("Data Engineer", "Applyco", url="https://boards.greenhouse.io/applyco/jobs/1")
+    job_id = int(out.split("#")[1].split(":")[0])
+    assert "not ready #%d" % job_id in server.apply_queue() and "eligibility is unknown" in server.apply_queue()
+    assert "fill needs a queued" in server.apply_fill(job_id)  # nothing opens for a job not in the queue
+    assert "submit needs a job in ready_to_submit" in server.apply_submit(job_id)
+    assert server.apply_set_answer("2 weeks", key="notice_period") == "Saved under answers.notice_period."
+    assert server.apply_set_answer("LinkedIn", question="How did you hear about Applyco?") == "Saved under questions."
+    assert server.apply_set_answer("x").startswith("Pass a key")
+    bank = answers.load_bank()
+    assert bank["answers"]["notice_period"] == "2 weeks" and answers.resolve("How did you hear about Applyco?", bank)[0] == "LinkedIn"
+    assert "Invalid" not in server.update_job_status(job_id, "needs_input")
+
+
 if __name__ == "__main__":
     server.scrape_jobs, brazil_scrapers.search_gupy = linkedin, gupy
     for name, fn in list(globals().items()):
