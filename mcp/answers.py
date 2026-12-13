@@ -30,31 +30,10 @@ def fold(text) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.]+", " ", text)).strip(" .")
 
 
-# Countries a work-authorization question may name (on the folded text; "US" also as uppercase in the
-# original). A question is answered only for one named country that the bank holds answers for.
-COUNTRIES = {
-    "united states": r"united states|\bu\.s\b|\busa\b|\bamerica\b|h ?1 ?b|green card",
-    "brazil": r"\bbra[sz]il",
-    "canada": r"\bcanad", "united kingdom": r"united kingdom|\buk\b|britain|england", "ireland": r"\bireland",
-    "portugal": r"\bportugal", "spain": r"\bspain|espanha", "germany": r"\bgermany|alemanha", "france": r"\bfrance",
-    "netherlands": r"netherlands|holland", "poland": r"\bpoland", "european union": r"\beu\b|european union|\beurope",
-    "mexico": r"\bmexic", "argentina": r"\bargentin", "colombia": r"\bcolombia", "chile": r"\bchile",
-    "india": r"\bindia\b", "australia": r"\baustralia", "israel": r"\bisrael", "singapore": r"\bsingapore",
-    "switzerland": r"switzerland", "sweden": r"\bsweden", "japan": r"\bjapan",
-}
-RESIDENCE = re.compile(r"current (location|country)|country (where )?you (currently )?(live|reside)|country of residence|"
-                       r"where you (currently )?(live|reside)|pais (onde|de residencia)")
 AUTH = re.compile(r"(authori[sz]ed|eligible|legally|right|permitted|permission) to work|work permit|autorizad.*trabalh|"
                   r"permissao (de|para) trabalh")
 SPONSOR = re.compile(r"sponsor|visa|patrocinio")
 
-
-def mentioned_countries(question: str) -> set:
-    q = fold(question)
-    found = {name for name, rx in COUNTRIES.items() if re.search(rx, q)}
-    if re.search(r"\bUS\b", question or ""):
-        found.add("united states")
-    return found
 
 # (key, pattern on the folded question). First match wins, so specific patterns come first.
 RULES = [
@@ -145,12 +124,18 @@ def save_bank(bank: dict, path: str = None):
         pass
 
 
-def set_answer(bank: dict, value, key: str = None, question: str = None) -> dict:
-    """Store a canonical answer (key) or the answer to one exact question (question)."""
+def question_key(question: str, options=None) -> str:
+    """The exact-question cache key: the normalised question, plus its option set when it has one."""
+    q = fold(re.sub(r"[*✱]", " ", question or ""))
+    return f"{q} || {' | '.join(sorted(fold(o) for o in options))}" if options else q
+
+
+def set_answer(bank: dict, value, key: str = None, question: str = None, options=None) -> dict:
+    """Store a canonical answer (key) or the answer to one exact question (and option set)."""
     if key:
         bank["answers"][key] = value
     elif question:
-        bank["questions"][fold(question)] = value
+        bank["questions"][question_key(question, options)] = value
     else:
         raise ValueError("pass a key or a question")
     return bank
@@ -177,6 +162,8 @@ def resolve_salary(question: str, salary, field_type: str):
     ambiguous). A different period in the same currency is converted only when exact (year <-> month)
     and the source says "converted": such an answer is review-only.
     """
+    if isinstance(salary, dict) and salary.get("period") not in ("year", "month", "hour"):
+        return None, "the banked salary needs a period (year, month or hour)"
     if not isinstance(salary, dict) or not salary.get("currency") or not isinstance(salary.get("amount"), (int, float)):
         if field_type == "number" or not salary:
             return None, "salary in the bank needs currency, amount and period"
@@ -188,7 +175,7 @@ def resolve_salary(question: str, salary, field_type: str):
         q += " gbp"
     curs = {c for c, rx in CURRENCIES.items() if re.search(rx, q)}
     pers = {p for p, rx in PERIODS.items() if re.search(rx, q)}
-    cur, per, amount = salary["currency"].upper(), salary.get("period", "year"), salary["amount"]
+    cur, per, amount = salary["currency"].upper(), salary["period"], salary["amount"]
     if len(curs) > 1 or len(pers) > 1:
         return None, "the question names several currencies or periods"
     if curs and curs != {cur}:
@@ -209,24 +196,32 @@ def resolve_salary(question: str, salary, field_type: str):
     return format_salary({"currency": cur, "amount": amount, "period": per}), source
 
 
+COUNTRY_ALIASES = {"united states": ("united states", "the united states", "the u.s", "u.s", "the us", "usa", "us"),
+                   "brazil": ("brazil", "brasil")}
+
+
 def resolve_work_authorization(question: str, answers: dict):
-    """Authorization or sponsorship for the one country a question names (or the country of residence)."""
-    q = fold(question)
-    auth, spons = AUTH.search(q), SPONSOR.search(q)
-    if auth and spons:
-        return None, "authorization and sponsorship in one question: ask the human"
-    countries = mentioned_countries(question)
-    if not countries and RESIDENCE.search(q) and answers.get("country"):
-        countries = {fold(answers["country"])}
-    if len(countries) != 1:
-        return None, "the question names no single country: ask the human"
-    country = countries.pop()
+    """Authorization or sponsorship, only for an exact template naming one banked country.
+
+    "Are you (legally) authorized to work in <C>?" and "Will/Do you (now or in the future) require
+    (visa) sponsorship to work in <C>?". Anything else (negations, "without", visa wording,
+    regions, no country) goes to the human, whose answer is then kept for that exact question.
+    """
+    q = fold(re.sub(r"[*✱]", " ", question or "")).rstrip("?").strip()
     table = {fold(k): v for k, v in (answers.get("work_authorization") or {}).items()}
-    field = "sponsorship" if spons else "authorized"
-    value = (table.get(country) or {}).get(field)
-    if value in (None, ""):
-        return None, f"no banked {field} answer for {country}"
-    return _yes_no(value), f"bank:work_authorization.{country}.{field}"
+    for country, entry in table.items():
+        names = "|".join(re.escape(n) for n in COUNTRY_ALIASES.get(country, (country,)))
+        if re.fullmatch(rf"are you (legally )?(authori[sz]ed|eligible) to work in ({names})", q):
+            field = "authorized"
+        elif re.fullmatch(rf"(will|do) you (now or in the future )?require (visa )?sponsorship to work in ({names})", q):
+            field = "sponsorship"
+        else:
+            continue
+        value = (entry or {}).get(field)
+        if value in (None, ""):
+            return None, f"no banked {field} answer for {country}"
+        return _yes_no(value), f"bank:work_authorization.{country}.{field}"
+    return None, "work authorization in a form the bank does not cover: ask the human"
 
 
 def _yes_no(value) -> str:
@@ -235,15 +230,16 @@ def _yes_no(value) -> str:
     return str(value)
 
 
-def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str = ""):
+def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str = "", options=None):
     """The answer to a form question: (answer, source) or (None, reason).
 
     source names where it came from ("bank:<key>", "bank:question", "prep:cover_note",
     "default:decline"). answer for a decline is the marker DECLINE_MARK, picked among the options later.
     """
-    exact = bank.get("questions", {}).get(fold(question))
-    if exact not in (None, ""):
-        return exact, "bank:question"
+    cache = bank.get("questions", {})
+    for k in ([question_key(question, options)] if options else []) + [question_key(question)]:
+        if cache.get(k) not in (None, ""):  # the human's own answer to this exact question comes first
+            return cache[k], "bank:question"
     key, detail = classify(question)
     answers = bank.get("answers", {})
     if key is None:

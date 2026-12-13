@@ -55,6 +55,7 @@ def main(argv=None):
     asub.add_parser("list")
     s = asub.add_parser("set")
     s.add_argument("--question", help="store the answer for this exact question")
+    s.add_argument("--options", help="the question's offered options, separated by |")
     s.add_argument("key_or_value", nargs="+")
     args = ap.parse_args(argv)
 
@@ -64,7 +65,8 @@ def main(argv=None):
             print(json.dumps(bank, indent=2, ensure_ascii=False))
             return 0
         if args.question:
-            bank_mod.set_answer(bank, " ".join(args.key_or_value), question=args.question)
+            bank_mod.set_answer(bank, " ".join(args.key_or_value), question=args.question,
+                                options=args.options.split("|") if args.options else None)
         else:
             if len(args.key_or_value) < 2:
                 raise SystemExit("answers set <key> <value>  or  answers set --question <q> <value>")
