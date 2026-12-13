@@ -178,11 +178,18 @@ def test_record_run_counts_a_copy_on_another_board_as_seen():
 
 
 def test_jobs_past_the_shown_ones_stay_new():
-    jobs = [{"url": f"https://z/{i}", "also_on": []} for i in range(3)]
-    assert kanban.record_run(jobs, [], shown=2)["new"] == 3
-    jobs = [{"url": f"https://z/{i}", "also_on": []} for i in range(3)]
-    run = kanban.record_run(jobs, [])
-    assert [j["new"] for j in jobs] == [False, False, True] and run["new"] == 1, jobs
+    jobs = [{"url": f"https://z/{i}", "also_on": [], "score": 9 - i} for i in range(3)]
+    assert kanban.record_run(jobs[:2], [])["new"] == 2  # z/0 and z/1 seen
+    # z/2 ranks third but is the only new one: it is among the two shown, in score order
+    jobs = [{"url": f"https://z/{i}", "also_on": [], "score": 9 - i} for i in range(3)]
+    run = kanban.record_run(jobs, [], limit=2)
+    assert [j["url"] for j in jobs] == ["https://z/0", "https://z/2"] and jobs[1]["new"], jobs
+    assert run["new"] == 1 and run["total"] == 3, run
+    # a new job cut off by the limit is not counted, and stays new next time
+    jobs = [{"url": f"https://w/{i}", "also_on": []} for i in range(3)]
+    assert kanban.record_run(jobs, [], limit=2)["new"] == 2 and len(jobs) == 2
+    jobs = [{"url": "https://w/2", "also_on": []}]
+    assert kanban.record_run(jobs, [])["new"] == 1
 
 
 def test_scheduler_saves_matches_and_records_the_run():

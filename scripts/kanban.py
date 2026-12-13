@@ -201,33 +201,38 @@ def _run_tables(conn):
                     finished_at TEXT, total INTEGER, new INTEGER, failures TEXT)""")
 
 
-def record_run(jobs, queries, kind="search", shown=None):
+def record_run(jobs, queries, kind="search", limit=None):
     """Mark each job new unless one of its URLs was shown by an earlier run, and store the run.
 
-    jobs: scored dicts with url and also_on (each gets "new" and "first_seen"); queries: the
-    board notes, whose errors become the run's failures; shown: how many of jobs the run returns.
-    Only those are marked seen, so a new job cut off by the limit is still new next time.
-    Returns the run summary.
+    jobs: scored dicts with url and also_on, best first (each gets "new" and "first_seen"); queries:
+    the board notes, whose errors become the run's failures. limit: how many jobs the run shows;
+    jobs is cut to that many in place, new ones first (kept in their order), so every new job
+    counted can be opened. Only shown jobs are marked seen: one cut off is still new next time.
+    Returns the run summary (total: all jobs found; new: the new ones shown).
     """
     now = datetime.now().isoformat(timespec="seconds")
     failures = [{"board": q["query"], "error": q["error"]} for q in queries if q.get("error")]
+    total = len(jobs)
     conn = sqlite3.connect(DB_PATH)
     _run_tables(conn)
-    new = 0
+    urls_of = {}
     for i, job in enumerate(jobs):
-        urls = [u for u in [job.get("url")] + [o["url"] for o in job.get("also_on", [])] if u]
+        urls = urls_of[i] = [u for u in [job.get("url")] + [o["url"] for o in job.get("also_on", [])] if u]
         seen = [r[0] for r in conn.execute(
             f"SELECT first_seen FROM seen_jobs WHERE url IN ({','.join('?' * len(urls))})", urls)] if urls else []
         job["new"], job["first_seen"] = not seen, min(seen) if seen else now
-        new += job["new"]
-        if shown is None or i < shown:
-            conn.executemany("INSERT OR IGNORE INTO seen_jobs VALUES (?, ?)",
-                             [(u, job["first_seen"]) for u in urls])
+    if limit is not None and total > limit:
+        keep = set(sorted(range(total), key=lambda i: not jobs[i]["new"])[:limit])
+        jobs[:] = [job for i, job in enumerate(jobs) if i in keep]
+        urls_of = dict(enumerate(urls_of[i] for i in sorted(keep)))
+    for i, job in enumerate(jobs):
+        conn.executemany("INSERT OR IGNORE INTO seen_jobs VALUES (?, ?)", [(u, job["first_seen"]) for u in urls_of[i]])
+    new = sum(job["new"] for job in jobs)
     conn.execute("INSERT INTO runs (kind, finished_at, total, new, failures) VALUES (?, ?, ?, ?, ?)",
-                 (kind, now, len(jobs), new, json.dumps(failures)))
+                 (kind, now, total, new, json.dumps(failures)))
     conn.commit()
     conn.close()
-    return {"kind": kind, "finished_at": now, "total": len(jobs), "new": new, "failures": failures}
+    return {"kind": kind, "finished_at": now, "total": total, "new": new, "failures": failures}
 
 
 def last_run():
@@ -412,12 +417,12 @@ def run_search(params, kind="search"):
     scored_jobs = merge_duplicates(scored_jobs)
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
-    run = record_run(scored_jobs, queries_used, kind, shown=50)
+    run = record_run(scored_jobs, queries_used, kind, limit=50)  # cuts scored_jobs to 50, new ones first
 
     return {
-        "jobs": scored_jobs[:50],
+        "jobs": scored_jobs,
         "queries": queries_used,
-        "total": len(scored_jobs),
+        "total": run["total"],
         "run": run,
         "profile": {
             "name": f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip(),
