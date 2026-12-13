@@ -352,6 +352,27 @@ def test_scheduler_records_a_failed_run_as_failed():
     run_scheduler_once(partial)
     cron = kanban.load_config()["cron_jobs"][0]
     assert cron["last_run"] == cron["last_attempt"] and cron["last_error"] == "x (gupy): 503", cron
+
+    # every board answered with nothing (jobspy logs a LinkedIn 429 and returns no rows): a run, flagged
+    stored = kanban.load_config()
+    stored["cron_jobs"][0].update(last_run="2000-01-01T00:00:00", last_attempt="2000-01-01T00:00:00")
+    kanban.save_config(stored)
+
+    def empty(params, kind=""):
+        return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 0},
+                                                    {"query": "y (linkedin)", "count": 0}]}
+    run_scheduler_once(empty)
+    cron = kanban.load_config()["cron_jobs"][0]
+    assert cron["last_run"] == cron["last_attempt"] and "possible blocking" in cron["last_error"], cron
+    # one query with no results is no failure
+    stored["cron_jobs"][0].update(last_run="2000-01-01T00:00:00", last_attempt="2000-01-01T00:00:00")
+    kanban.save_config(stored)
+
+    def one_empty(params, kind=""):
+        return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 0},
+                                                    {"query": "y (linkedin)", "count": 2}]}
+    run_scheduler_once(one_empty)
+    assert kanban.load_config()["cron_jobs"][0]["last_error"] is None
     kanban.save_config({**kanban.load_config(), "cron_jobs": []})
 
 

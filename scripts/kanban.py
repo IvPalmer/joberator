@@ -2786,6 +2786,12 @@ def run_cron_scheduler():
                             error = "; ".join(f"{q['query']}: {q['error']}" for q in failed)[:500]
                             if len(failed) == len(result["queries"]):
                                 raise RuntimeError(f"every board failed: {error}")
+                        # jobspy logs a block (LinkedIn 429) and returns no rows, so a run where
+                        # every query found nothing is flagged; it still counts as a run, so a
+                        # blocked board is not hit again every hour. One empty query is normal.
+                        queries = result.get("queries", [])
+                        if not error and queries and not any(q.get("count") for q in queries):
+                            error = "no results from any board (possible blocking)"
                         min_score = cron.get("min_score", 40)
 
                         # Auto-save jobs above min_score
