@@ -29,8 +29,10 @@ from matching import (
     score_job as _score_job,
     below_min_salary,
     clean,
+    fold,
     format_salary,
     merge_duplicates as _merge_duplicates,
+    SCORE_VERSION,
 )
 
 mcp = FastMCP("joberator-jobs")
@@ -40,6 +42,7 @@ mcp = FastMCP("joberator-jobs")
 DB_DIR = os.path.expanduser("~/.joberator")
 DB_PATH = os.path.join(DB_DIR, "jobs.db")
 PROFILE_PATH = os.path.join(DB_DIR, "profile.json")
+CONFIG_PATH = os.path.join(DB_DIR, "config.json")  # the dashboard's settings
 
 VALID_STATUSES = [
     "interested", "applied", "interviewing", "offered", "rejected", "archived"
@@ -83,8 +86,11 @@ def _split_sites(sites):
             [s for s in names if s not in JOBSPY_SITES and s != "gupy"])
 
 
-def _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, notes):
-    """Gupy results for the queries and their Portuguese forms; notes get one line per query."""
+def _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, notes, errors=None):
+    """Gupy results for the queries and their Portuguese forms; notes get one line per query.
+
+    errors, when given, gets {"board", "query", "error"} for each failed query.
+    """
     from brazil_scrapers import portuguese_queries, search_gupy
     oldest = (datetime.now() - timedelta(hours=hours_old)).strftime("%Y-%m-%d") if hours_old > 0 else ""
     frames = []
@@ -94,6 +100,8 @@ def _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_ty
                     if not j["date_posted"] or j["date_posted"] >= oldest]
         except Exception as e:
             notes.append(f"{q} (gupy failed: {e})")
+            if errors is not None:
+                errors.append({"board": "gupy", "query": q, "error": str(e)})
             continue
         notes.append(f"{q} (gupy {len(jobs)})")
         if jobs:
@@ -895,17 +903,44 @@ def get_profile() -> str:
     return "\n".join(lines)
 
 
+def _profile_country(location: str) -> str:
+    """The country at the end of a profile location ("São Paulo, Brazil"), as Indeed names it, or ""."""
+    from jobspy.model import Country
+    for part in reversed([p.strip() for p in location.split(",") if p.strip()]):
+        name = {"brasil": "brazil"}.get(fold(part), fold(part))
+        try:
+            Country.from_string(name)
+            return name.title()
+        except ValueError:
+            continue
+    return ""
+
+
+def _search_defaults(profile: dict) -> dict:
+    """match_jobs defaults: the dashboard's saved search defaults, else remote on every board
+    this server searches, in the country of the profile's location."""
+    saved = {}
+    try:
+        with open(CONFIG_PATH) as f:
+            saved = json.load(f).get("search_defaults") or {}
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"is_remote": saved.get("is_remote", True),
+            "sites": saved.get("sites") or "linkedin,indeed,gupy",
+            "country": saved.get("country") or _profile_country(profile.get("location") or "") or "USA"}
+
+
 @mcp.tool()
 def match_jobs(
     search_term: str = "",
     location: str = "",
     results_wanted: int = 20,
     hours_old: int = 72,
-    is_remote: bool = False,
+    is_remote: bool | None = None,
     job_type: str = "",
     min_salary: int = 0,
-    sites: str = "linkedin,indeed",
-    country: str = "USA",
+    sites: str = "",
+    country: str = "",
     distance: int = 50,
 ) -> str:
     """Search for jobs and rank them by how well they match your full LinkedIn profile.
@@ -919,13 +954,18 @@ def match_jobs(
         location: City, state, or region
         results_wanted: Number of results per search query (default 20)
         hours_old: Only show jobs posted within this many hours (default 72)
-        is_remote: Filter for remote jobs only
+        is_remote: Filter for remote jobs only (default: the dashboard's setting, else on)
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
         sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil). Glassdoor,
-            ZipRecruiter and Google block this search, so they are skipped
-        country: Country for Indeed search (default USA)
+            ZipRecruiter and Google block this search, so they are skipped. Default: the
+            dashboard's setting, else linkedin,indeed,gupy
+        country: Country for Indeed, and for LinkedIn when no location is given; "worldwide"
+            skips Indeed. Default: the dashboard's setting, else the profile's country
         distance: Distance in miles from location (default 50)
+
+    Each job is marked eligible, uncertain or excluded for the candidate's location, with the
+    text that says so; excluded jobs are listed apart. Boards that fail are listed as errors.
     """
     if not os.path.exists(PROFILE_PATH):
         return (
@@ -938,6 +978,10 @@ def match_jobs(
         profile = json.load(f)
 
     fp = _build_profile_fingerprint(profile)
+    defaults = _search_defaults(profile)
+    is_remote = defaults["is_remote"] if is_remote is None else is_remote
+    sites = sites or defaults["sites"]
+    country = country or defaults["country"]
 
     # Determine search queries
     if search_term:
@@ -946,11 +990,15 @@ def match_jobs(
         queries = _generate_search_queries(fp)
 
     site_list, use_gupy, skipped = _split_sites(sites)
+    worldwide = country.lower() == "worldwide"
+    if worldwide:  # Indeed only searches one country
+        site_list = [s for s in site_list if s != "indeed"]
 
     # Run searches for each query, splitting sites for proper remote handling
     native_remote = {"linkedin"}
     text_remote = {"indeed"}
     all_jobs = []
+    board_errors = []
     queries_used = [f"{s} skipped: it blocks this search" for s in skipped]
     for query in queries:
         if is_remote:
@@ -971,11 +1019,13 @@ def match_jobs(
                 "search_term": search_query,
                 "results_wanted": results_wanted,
                 "hours_old": hours_old,
-                "country_indeed": country,
+                "country_indeed": "USA" if worldwide else country,
                 "linkedin_fetch_description": True,
             }
             if location:
                 kwargs["location"] = location
+            elif "linkedin" in sites_grp and not worldwide:
+                kwargs["location"] = country  # LinkedIn ignores country_indeed
             if is_remote:
                 kwargs["is_remote"] = True
             if job_type:
@@ -988,14 +1038,18 @@ def match_jobs(
                 if not result.empty:
                     all_jobs.append(result)
                     queries_used.append(f"{search_query} ({len(result)})")
-            except Exception:
-                continue
+            except Exception as e:
+                board_errors.append({"board": ", ".join(sites_grp), "query": search_query, "error": str(e)})
 
     if use_gupy:
-        all_jobs += _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, queries_used)
+        all_jobs += _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, queries_used,
+                                 board_errors)
 
+    errors_line = "**Board errors:** " + " | ".join(
+        f"{e['board']} \"{e['query']}\": {e['error'][:200]}" for e in board_errors) if board_errors else ""
     if not all_jobs:
-        return f"No jobs found. Tried: {' | '.join(queries_used) or ', '.join(queries)}"
+        tried = f"No jobs found. Tried: {' | '.join(queries_used) or ', '.join(queries)}"
+        return f"{tried}\n{errors_line}" if errors_line else tried
 
     # Combine and deduplicate by job URL
     jobs = pd.concat(all_jobs, ignore_index=True)
@@ -1011,7 +1065,7 @@ def match_jobs(
     for _, job in jobs.iterrows():
         desc = clean(job.get("description"))
         title = clean(job.get("title"))
-        total, pct, breakdown = _score_job(desc, title, fp)
+        total, pct, breakdown = _score_job(desc, title, fp, clean(job.get("location")), clean(job.get("site")))
         scored_jobs.append({"title": title, "company": clean(job.get("company")), "source": clean(job.get("site")),
                             "location": clean(job.get("location")),
                             "url": clean(job.get("job_url")), "score": total, "breakdown": breakdown, "row": (total, pct, breakdown, job)})
@@ -1020,8 +1074,10 @@ def match_jobs(
     merged = _merge_duplicates(scored_jobs)
     also_on = {id(j["row"][3]): j["also_on"] for j in merged}
     scored_jobs = [j["row"] for j in merged]
-    # US-only roles go last, whatever they score
-    scored_jobs.sort(key=lambda x: ("blocked" not in x[2], x[0]), reverse=True)
+    scored_jobs.sort(key=lambda x: x[0], reverse=True)
+    # Roles restricted to another country are listed apart, whatever they score
+    excluded = [j for j in scored_jobs if "blocked" in j[2]]
+    scored_jobs = [j for j in scored_jobs if "blocked" not in j[2]]
 
     # Format output
     full_name = f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip()
@@ -1030,8 +1086,12 @@ def match_jobs(
         f"*Profile: {len(fp['skills'])} skills, {len(fp['desc_techs'])} techs from experience, "
         f"{fp['years_exp']}y exp, seniority: {', '.join(fp['seniority']) or 'N/A'}*"
     )
+    output_lines.append(f"*Search: {'remote, ' if is_remote else ''}{country}, {sites}*")
     output_lines.append(f"*Queries: {' | '.join(queries_used)}*")
-    output_lines.append(f"*{len(scored_jobs)} unique jobs scored*\n")
+    if errors_line:
+        output_lines.append(errors_line)
+    output_lines.append(f"*{len(scored_jobs) + len(excluded)} unique jobs scored, {len(excluded)} excluded "
+                        f"(score v{SCORE_VERSION})*\n")
 
     for i, (total, pct, breakdown, job) in enumerate(scored_jobs[:30], 1):
         title = clean(job.get("title")) or "Unknown"
@@ -1049,8 +1109,8 @@ def match_jobs(
         output_lines.append(f"## {i}. {title}")
         output_lines.append(f"**Match: {pct}%** `{bar}`")
 
-        if breakdown.get("blocked"):
-            output_lines.append(f"**US only:** {breakdown['blocked']}")
+        elig = breakdown["eligibility"]
+        output_lines.append(f"**Eligibility:** {elig['status']}: \"{elig['evidence']}\"")
 
         # Show what matched
         match_details = []
@@ -1066,6 +1126,10 @@ def match_jobs(
             match_details.append(f"Domain: {', '.join(breakdown['domains'][:3])}")
         if match_details:
             output_lines.append(f"**Why:** {' · '.join(match_details)}")
+        if breakdown["missing_required"]:
+            output_lines.append(f"**Missing (required):** {', '.join(breakdown['missing_required'])}")
+        if breakdown["missing_nice"]:
+            output_lines.append(f"**Missing (nice to have):** {', '.join(breakdown['missing_nice'])}")
 
         output_lines.append(f"**Company:** {company}")
         output_lines.append(f"**Location:** {loc}")
@@ -1079,6 +1143,13 @@ def match_jobs(
         for other in also_on[id(job)]:
             output_lines.append(f"**Also on {other['source']}:** {other['url']}")
         output_lines.append("")
+
+    if excluded:
+        output_lines.append(f"# Excluded: restricted to another country ({len(excluded)})")
+        for total, pct, breakdown, job in excluded:
+            output_lines.append(f"- {clean(job.get('title')) or 'Unknown'} at {clean(job.get('company')) or 'Unknown'} "
+                                f"({pct}%, {clean(job.get('site'))}): \"{breakdown['blocked']}\" {clean(job.get('job_url'))}"
+                                + "".join(f" (also on {o['source']}: {o['url']})" for o in also_on[id(job)]))
 
     return "\n".join(output_lines)
 
