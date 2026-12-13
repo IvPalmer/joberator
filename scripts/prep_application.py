@@ -109,10 +109,12 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:60] or "job"
 
 
-def refuse_repo_path(path: str):
+def refuse_repo_path(path: str, *, allow_ignored=True,
+                     output_hint="~/.joberator/applications or a gitignored job-applications/ folder"):
     """Exit unless writing to path keeps the files out of every git work tree.
 
-    Symlinks are resolved first. Inside a work tree, only a gitignored job-applications/ folder is allowed.
+    Symlinks are resolved first. Inside a work tree, only a gitignored job-applications/ folder is allowed,
+    unless allow_ignored=False (which refuses every work-tree path).
     """
     real = os.path.realpath(path)
     top = real
@@ -121,11 +123,10 @@ def refuse_repo_path(path: str):
             return
         top = os.path.dirname(top)
     rel = os.path.relpath(real, top)
-    if "job-applications" in rel.split(os.sep)[:-1] and subprocess.run(
+    if allow_ignored and "job-applications" in rel.split(os.sep)[:-1] and subprocess.run(
             ["git", "-C", top, "check-ignore", "-q", rel], capture_output=True).returncode == 0:
         return
-    raise SystemExit(f"Refusing to write inside the git work tree {top}; use ~/.joberator/applications "
-                     "or a gitignored job-applications/ folder")
+    raise SystemExit(f"Refusing to write inside the git work tree {top}; use {output_hint}")
 
 
 def cmd_facts(args):

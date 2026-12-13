@@ -252,8 +252,11 @@ def get_profile():
     return None
 
 
-def run_search(params, kind="search"):
-    """Run a job search using jobspy + brazilian scrapers + scoring engine."""
+def run_search(params, kind="search", *, record=True):
+    """Run a job search using jobspy + brazilian scrapers + scoring engine.
+
+    record=False returns all scored jobs without writing run/seen state or capping the list.
+    """
     from jobspy import scrape_jobs
     from matching import (below_min_salary, build_profile_fingerprint, clean, format_salary,
                           generate_search_queries, merge_duplicates, score_job)
@@ -372,7 +375,8 @@ def run_search(params, kind="search"):
                 queries_used.append({"query": f"{search_query} ({', '.join(sites_group)})", "count": 0, "error": str(e)})
 
     if not all_jobs:
-        return {"jobs": [], "queries": queries_used, "total": 0, "run": record_run([], queries_used, kind)}
+        return {"jobs": [], "queries": queries_used, "total": 0,
+                "run": record_run([], queries_used, kind) if record else {"total": 0}}
 
     import pandas as pd
     jobs = pd.concat(all_jobs, ignore_index=True)
@@ -417,7 +421,8 @@ def run_search(params, kind="search"):
     scored_jobs = merge_duplicates(scored_jobs)
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
-    run = record_run(scored_jobs, queries_used, kind, limit=50)  # cuts scored_jobs to 50, new ones first
+    run = (record_run(scored_jobs, queries_used, kind, limit=50) if record
+           else {"total": len(scored_jobs)})  # dashboard caps at 50; evaluation keeps all
 
     return {
         "jobs": scored_jobs,
