@@ -908,13 +908,13 @@ def get_profile() -> str:
 def _profile_country(location: str) -> str:
     """The country at the end of a profile location ("São Paulo, Brazil"), as Indeed names it, or ""."""
     from jobspy.model import Country
+    # a member's value is its name (1.5) or a tuple starting with it (1.1): "brazil", "usa,us,united states"
+    names = {n.strip() for c in Country
+             for n in (c.value if isinstance(c.value, str) else c.value[0]).split(",")}
     for part in reversed([p.strip() for p in location.split(",") if p.strip()]):
         name = {"brasil": "brazil"}.get(fold(part), fold(part))
-        try:
-            Country.from_string(name)
+        if name in names:
             return name.title()
-        except ValueError:
-            continue
     return ""
 
 
