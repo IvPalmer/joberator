@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy to ~/.joberator/employers.json and edit. Board tokens are the company slug in each ATS URL: boards.greenhouse.io/<token>, jobs.lever.co/<token>, jobs.ashbyhq.com/<token>. Feeds take category slugs: weworkremotely.com/categories/<slug>.rss, remotive.com/api/remote-jobs?category=<slug>.",
+  "greenhouse": ["gitlab", "fivetran"],
+  "lever": ["toptal"],
+  "ashby": ["modal", "hex", "supabase", "posthog", "airbyte"],
+  "weworkremotely": ["remote-back-end-programming-jobs", "remote-full-stack-programming-jobs", "remote-devops-sysadmin-jobs"],
+  "remotive": ["data"]
+}
