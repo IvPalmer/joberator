@@ -394,6 +394,35 @@ def test_scheduler_records_a_failed_run_as_failed():
     kanban.save_config({**kanban.load_config(), "cron_jobs": []})
 
 
+def test_auto_apply_statuses_and_endpoints():
+    status, made = call("POST", "/api/jobs", {"title": "Apply me", "company": "Fakeco", "url": "https://e.com/apply-1"})
+    job_id = made["id"]
+    for st in ("queued", "needs_input", "ready_to_submit", "submitted"):
+        assert call("PATCH", f"/api/jobs/{job_id}", {"status": st})[0] == 200, st
+    assert call("GET", f"/api/apply/{job_id}")[1] == {"task": None, "last": None}
+    assert call("GET", f"/api/apply/{job_id}/screenshot")[0] == 404
+    assert call("POST", f"/api/apply/{job_id}/fill", '{"mode": "review"}', "text/plain")[0] == 415
+    assert call("POST", f"/api/apply/{job_id}/delete", {})[0] == 404
+    # a screenshot is served only from ~/.joberator/applications
+    outside = os.path.join(tempfile.mkdtemp(), "x.png")
+    inside = os.path.join(kanban.auto_apply.APPLICATIONS, f"{job_id}-fakeco", "apply-fill.png")
+    os.makedirs(os.path.dirname(inside))
+    for path in (outside, inside):
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG fake")
+    conn = kanban.auto_apply.connect(kanban.DB_PATH)
+    kanban.auto_apply.log_attempt(conn, job_id, "fill", "ready_to_submit", "review", "greenhouse", screenshot=outside)
+    assert call("GET", f"/api/apply/{job_id}/screenshot")[0] == 404
+    kanban.auto_apply.log_attempt(conn, job_id, "fill", "ready_to_submit", "review", "greenhouse", "x", "filled", inside)
+    conn.close()
+    with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/api/apply/{job_id}/screenshot", timeout=5) as res:
+        assert res.headers["Content-Type"] == "image/png" and res.read() == b"\x89PNG fake"
+    job = next(j for j in call("GET", "/api/jobs")[1] if j["id"] == job_id)
+    assert job["apply"] == {"action": "fill", "mode": "review", "result": "ready_to_submit", "reason": "filled",
+                            "has_screenshot": True}, job
+    assert call("GET", f"/api/apply/{job_id}")[1]["last"]["result"] == "ready_to_submit"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
