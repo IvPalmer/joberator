@@ -215,7 +215,7 @@ _PLACES = r"(?:[a-z]+(?:,| or| and|/) ?){0,3}"  # "in the US, Canada or LATAM": 
 
 def _hiring_in(place: str) -> str:
     """Strong phrases that open the role to applicants in a place."""
-    return (rf"\bopen to (?:{_WHO} )?(?:(?:based|located|residing) )?(?:in|from) (?:the )?{_PLACES}(?:{place})\b"
+    return (rf"\bopen to (?:{_WHO} )?(?:(?:based|located|residing) )?(?:(?:in|from) )?(?:the )?{_PLACES}(?:{place})\b"
             rf"|\bhiring (?:in|from|across) (?:the )?{_PLACES}(?:{place})\b"
             rf"|\b(?:{_WHO} |you )?(?:must|should|need to) (?:be (?:based|located)|reside|live) in (?:the )?{_PLACES}(?:{place})\b"
             rf"|\b{_WHO} (?:based|located|residing) in (?:the )?{_PLACES}(?:{place})\b"
@@ -265,6 +265,21 @@ def _quote(text: str, pattern: str) -> str:
     return ""
 
 
+_NEGATION = re.compile(r"\b(?:not|no|cannot|can't|unable|never|nao|nem)\b")
+
+
+def _negated_opening(text: str) -> str:
+    """The sentence where a Brazil or LATAM opening is negated earlier in its clause ("we are not
+    hiring in Brazil"), or "": a negated opening closes the role."""
+    for sentence in _sentences(text):
+        folded = fold(sentence)
+        for _, pattern in _OPEN_TO_BRAZIL[:2]:
+            for m in re.finditer(pattern, folded):
+                if _NEGATION.search(re.split(r"[,;:]", folded[:m.start()])[-1]):
+                    return sentence.strip()[:200]
+    return ""
+
+
 def eligibility(text: str, title: str = "", location: str = "", source: str = "", home: str = "") -> dict:
     """Whether someone living in Brazil can take the job, with the text that says so.
 
@@ -279,7 +294,7 @@ def eligibility(text: str, title: str = "", location: str = "", source: str = ""
     blocker = work_auth_blocker(full, home)
     if blocker:
         return {"status": "excluded", "evidence": blocker, "signals": ["restricted to another country"]}
-    closed = _quote(full, _NOT_BRAZIL)
+    closed = _quote(full, _NOT_BRAZIL) or _negated_opening(full)
     if closed:
         return {"status": "excluded", "evidence": closed, "signals": ["not open to Brazil"]}
     evidence = ""
@@ -586,15 +601,16 @@ _EXAMPLES = re.compile(r"(?:\be\.g\.|\bsuch as|\bfor example|\bpor exemplo|\bcom
 _OR_GAP = re.compile(r"\s*,?\s*(?:\bor\b|\bou\b|/)\s*")
 
 
-def skill_groups(text: str, extra=()) -> list:
+def skill_groups(text: str, extra=(), alt=()) -> list:
     """The known skills a folded text names, as groups any one of which meets the requirement.
 
     "Airflow or Dagster", "Airflow/Dagster", "Airflow ou Dagster", "Python, Scala or Java" and the
     examples after "e.g." or "such as" are one group each; every other skill is a group of its own.
     extra: more folded terms (the candidate's own skills) that can be an alternative in a group
-    ("Airflow or Prefect"); a group of only extra terms is dropped.
+    ("Airflow or Prefect") or a requirement of their own. alt: terms that only meet a group with
+    a known or extra term in it (techs read from the candidate's experience).
     """
-    vocab = {**{t: [t] for t in extra if t.strip()}, **_SKILLS}
+    vocab = {**{t: [t] for t in [*alt, *extra] if t.strip()}, **_SKILLS}
     found = sorted((m.start(), -m.end(), name not in _SKILLS, name) for name, forms in vocab.items() for f in forms
                    for m in re.finditer(rf"(?<![\w+#&]){re.escape(f)}{'s?' if len(f) > 3 else ''}(?![\w+#&])", text))
     spans, end = [], 0
@@ -620,7 +636,7 @@ def skill_groups(text: str, extra=()) -> list:
     unique = []
     for g in groups:
         g = list(dict.fromkeys(g))
-        if g not in unique and any(n in _SKILLS for n in g):
+        if g not in unique and any(n not in alt or n in _SKILLS or n in extra for n in g):
             unique.append(g)
     return unique
 
@@ -697,12 +713,18 @@ def score_job(job_text: str, job_title: str, fp: dict, location: str = "", sourc
     # --- Requirements covered (0-15 required, 0-5 nice to have) ---
     have = fold(" ".join(fp["skills"] + fp["desc_techs"] + fp["domains"]))
     parts = split_requirements(job_text)
-    required = skills_in(parts["required"])
-    nice = [s for s in skills_in(parts["nice"]) if s not in required]
-    own = [fold(t) for t in fp["skills"] + fp["desc_techs"]]
-    req_groups = skill_groups(parts["required"], own)
-    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"], own))
-                   if any(n in _SKILLS for n in g)]
+    # Profile skills the dictionary does not know ("Prefect") are requirements too; ones holding a
+    # known skill ("Apache Airflow", "SQL Server") are that skill. Two letters are too vague ("Go").
+    known = [f for forms in _SKILLS.values() for f in forms]
+    own = [t for t in map(fold, fp["skills"]) if len(t) > 2 and not any(has_term(f, t) for f in known)]
+    # techs from the experience text ("Oracle") only meet an alternative: "PostgreSQL or Oracle"
+    alt = [t for t in map(fold, fp["desc_techs"]) if len(t) > 2 and t not in own and not any(has_term(f, t) for f in known)]
+    req_groups = skill_groups(parts["required"], own, alt)
+    required = list(dict.fromkeys(skills_in(parts["required"]) + [n for g in req_groups for n in g]))
+    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"], own, alt))
+                   if any(n not in alt for n in g)]
+    nice = list(dict.fromkeys([s for s in skills_in(parts["nice"]) if s not in required]
+                              + [n for g in nice_groups for n in g]))
 
     def met(group):  # "Airflow or Dagster" is met by either
         return any(has_term(f, have) for n in group for f in _SKILLS.get(n, [n]))
