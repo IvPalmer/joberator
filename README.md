@@ -144,22 +144,6 @@ Re-open LinkedIn in Chrome, make sure you're logged in, then re-run the profile 
 **macOS Keychain prompt keeps appearing**
 Click "Always Allow" when prompted to grant access to Chrome Safe Storage.
 
-## Future: LinkedIn Profile Update
+## LinkedIn Is Read-Only
 
-The Voyager API (LinkedIn's internal API) supports profile editing via the same `li_at` cookie used for reading. This could enable programmatic updates to headline, summary, skills, and experience.
-
-### Approach
-1. Intercept Chrome DevTools network requests while editing profile fields
-2. Capture Voyager API endpoints, methods, headers, and JSON payloads
-3. Replay requests with `li_at` cookie + CSRF token (`JSESSIONID`)
-
-### Known Details
-- Endpoints are under `/voyager/api/identity/` (POST/PATCH)
-- Requires both `li_at` and `JSESSIONID` cookies
-- Risk level: low-medium for infrequent edits to your own profile
-- No existing Python library supports this — would need custom implementation
-
-### Use Cases
-- Auto-update headline to match target roles
-- Sync skills from resume to LinkedIn
-- Bulk update experience descriptions with keyword optimization
+Joberator only reads from LinkedIn: your profile (for matching) and job listings. It does not write to your profile or send messages through the Voyager API: programmatic writes break LinkedIn's terms of service and risk an account ban. Edit your profile yourself on linkedin.com, then re-run the profile sync.

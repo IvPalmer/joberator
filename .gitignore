@@ -22,3 +22,6 @@ tmp/
 
 # Private search registry: salary goal and contact names (this repo is public)
 mcp/search_targets.json
+
+# LinkedIn Connections export (other people's details); keep it in ~/.joberator/
+Connections.csv
