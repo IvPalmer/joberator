@@ -130,6 +130,53 @@ def test_search():
             sys.modules.pop(name) if module is None else sys.modules.update({name: module})
 
 
+def test_employer_boards_and_fresh_queue():
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import employer_sources as es
+    home = os.environ["HOME"]
+    from test_sources import BODIES  # recorded payloads; importing it points HOME elsewhere
+    os.environ["HOME"] = home
+
+    def fetch(site, board):
+        if board == "dead":
+            raise OSError("HTTP Error 404: Not Found")
+        return BODIES[site]
+
+    with open(kanban.PROFILE_PATH, "w") as f:
+        json.dump({"first_name": "A", "location": "Brazil", "skills": ["Python", "SQL", "dbt"]}, f)
+    with open(es.config_path(), "w") as f:
+        json.dump({"greenhouse": ["gitlab", "dead"], "remotive": ["data"]}, f)
+    real, es.fetch = es.fetch, fetch
+    try:
+        params = {"search_term": "data engineer", "sites": "greenhouse,remotive", "hours_old": 0,
+                  "is_remote": False}
+        out = kanban.run_search(params)
+        assert [j["source"] for j in out["jobs"]] == ["remotive"], out["jobs"]
+        assert out["jobs"][0]["new"] and out["run"]["new"] == 1
+        chips = {q["query"]: q for q in out["queries"]}
+        assert chips["dead (greenhouse)"]["error"] and chips["data (remotive)"]["count"] == 1
+        assert "greenhouse (no longer searched)" not in chips
+        # the next run has nothing new, and its failure is what the page shows
+        out = kanban.run_search({**params, "search_term": "data scientist"}, kind="schedule: nightly")
+        assert {j["source"] for j in out["jobs"]} == {"greenhouse"} and all(j["new"] for j in out["jobs"])
+        out = kanban.run_search({**params, "search_term": "data"}, kind="schedule: nightly")
+        assert out["total"] == 3 and out["run"]["new"] == 0 and not any(j["new"] for j in out["jobs"])
+        status, last = call("GET", "/api/runs/last")
+        assert status == 200 and last["kind"] == "schedule: nightly" and last["new"] == 0
+        assert last["failures"] == [{"board": "dead (greenhouse)", "error": "OSError: HTTP Error 404: Not Found"}]
+    finally:
+        es.fetch = real
+        os.remove(es.config_path())
+
+
+def test_record_run_counts_a_copy_on_another_board_as_seen():
+    first = kanban.record_run([{"url": "https://x/1", "also_on": []}], [])
+    job = {"url": "https://y/1", "also_on": [{"source": "lever", "url": "https://x/1"}]}
+    run = kanban.record_run([job], [{"query": "a (lever)", "count": 0, "error": "timeout"}])
+    assert not job["new"] and job["first_seen"] == first["finished_at"] and run["new"] == 0
+    assert run["failures"] == [{"board": "a (lever)", "error": "timeout"}]
+
+
 def test_scheduler_saves_matches_and_records_the_run():
     import time
     for job in kanban.get_jobs():
@@ -139,7 +186,7 @@ def test_scheduler_saves_matches_and_records_the_run():
         {"name": "on", "enabled": True, "min_score": 50, "schedule": "daily", "last_run": None, "search_params": {}},
         {"name": "off", "enabled": False, "search_params": {}}]})
 
-    def found(params):
+    def found(params, kind="search"):
         job = {"title": "T", "company": "C", "location": "", "salary": "", "source": "x", "description": ""}
         return {"jobs": [{**job, "url": "a", "score": 80, "breakdown": {}},
                          {**job, "url": "b", "score": 80, "breakdown": {"blocked": "US only"}},
