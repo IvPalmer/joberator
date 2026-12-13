@@ -270,17 +270,24 @@ _NEGATION = re.compile(r"\b(?:not(?! only)|never|no longer|no|nao|nem|unable|can
 _CLAUSE_END = re.compile(r"[,;:]|\b(?:and|but|e|mas|while)\b")
 
 
-def _negated_opening(text: str) -> str:
-    """The sentence where a Brazil or LATAM opening is negated within the four words before it, in
-    the same clause ("we aren't hiring in Brazil"), or "": a negated opening closes the role."""
+_NEGATED_HIRING = re.compile(rf"{_NEGATION.pattern}.*\b(?:accept|hir(?:e|ing)|consider|employ|open)")
+
+
+def _negated_opening(text: str) -> tuple:
+    """("excluded", sentence) when a Brazil or LATAM opening is negated in its clause: within the
+    four words before it ("we aren't hiring in Brazil") or by a negated hiring verb ("cannot
+    currently accept applications from candidates based in Brazil"). ("uncertain", sentence) when
+    some other negation comes earlier in the clause. ("", "") otherwise."""
     for sentence in _sentences(text):
         folded = fold(sentence.replace("\u2019", "'"))
         for _, pattern in _OPEN_TO_BRAZIL[:2]:
             for m in re.finditer(pattern, folded):
-                before = " ".join(_CLAUSE_END.split(folded[:m.start()])[-1].split()[-4:])
-                if _NEGATION.search(before):
-                    return sentence.strip()[:200]
-    return ""
+                clause = _CLAUSE_END.split(folded[:m.start()])[-1]
+                if _NEGATION.search(" ".join(clause.split()[-4:])) or _NEGATED_HIRING.search(clause):
+                    return "excluded", sentence.strip()[:200]
+                if _NEGATION.search(clause):
+                    return "uncertain", sentence.strip()[:200]
+    return "", ""
 
 
 def eligibility(text: str, title: str = "", location: str = "", source: str = "", home: str = "") -> dict:
@@ -297,9 +304,12 @@ def eligibility(text: str, title: str = "", location: str = "", source: str = ""
     blocker = work_auth_blocker(full, home)
     if blocker:
         return {"status": "excluded", "evidence": blocker, "signals": ["restricted to another country"]}
-    closed = _quote(full, _NOT_BRAZIL) or _negated_opening(full)
+    negated, sentence = _negated_opening(full)
+    closed = _quote(full, _NOT_BRAZIL) or (sentence if negated == "excluded" else "")
     if closed:
         return {"status": "excluded", "evidence": closed, "signals": ["not open to Brazil"]}
+    if negated:  # a negation somewhere before the opening: never eligible
+        return {"status": "uncertain", "evidence": sentence, "signals": ["negated opening"]}
     evidence = ""
     if source in ("gupy", "vagas"):
         signals.append("Brazilian board")
