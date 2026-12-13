@@ -265,17 +265,20 @@ def _quote(text: str, pattern: str) -> str:
     return ""
 
 
-_NEGATION = re.compile(r"\b(?:not|no|cannot|can't|unable|never|nao|nem)\b")
+# A negation shortly before an opening, in the same clause; "not only" is no negation.
+_NEGATION = re.compile(r"\b(?:not(?! only)|never|no longer|no|nao|nem|unable|cannot|\w+n't)\b")
+_CLAUSE_END = re.compile(r"[,;:]|\b(?:and|but|e|mas|while)\b")
 
 
 def _negated_opening(text: str) -> str:
-    """The sentence where a Brazil or LATAM opening is negated earlier in its clause ("we are not
-    hiring in Brazil"), or "": a negated opening closes the role."""
+    """The sentence where a Brazil or LATAM opening is negated within the four words before it, in
+    the same clause ("we aren't hiring in Brazil"), or "": a negated opening closes the role."""
     for sentence in _sentences(text):
-        folded = fold(sentence)
+        folded = fold(sentence.replace("\u2019", "'"))
         for _, pattern in _OPEN_TO_BRAZIL[:2]:
             for m in re.finditer(pattern, folded):
-                if _NEGATION.search(re.split(r"[,;:]", folded[:m.start()])[-1]):
+                before = " ".join(_CLAUSE_END.split(folded[:m.start()])[-1].split()[-4:])
+                if _NEGATION.search(before):
                     return sentence.strip()[:200]
     return ""
 
