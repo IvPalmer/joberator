@@ -53,7 +53,7 @@ Opens at `http://localhost:5151`.
 ## Dashboard
 
 - **Search tab** — Search 4 platforms simultaneously, results scored against your profile
-- **Board tab** — Kanban board to track applications (interested → applied → interviewing → offered)
+- **Board tab** — Kanban board to track applications (interested → queued → needs input → ready to submit → submitted → applied → interviewing → offered); auto-apply cards have Fill, Review screenshot and Submit buttons
 - **Settings tab** — Search defaults, scheduled searches, profile info
 
 ## Features
@@ -81,6 +81,32 @@ Opens at `http://localhost:5151`.
 - Notes on each job card
 - URL deduplication (no double-saves)
 - Apply button and status changes directly from job detail modal
+
+### Auto-apply (targeted, capped, truthful)
+Fills application forms on **Greenhouse**, **Lever** and **Ashby** for a few well-matched jobs, from your own verified answers. See `skills/auto-apply/SKILL.md`.
+
+- **Only good jobs:** a saved job is queued when its eligibility from Brazil is `eligible`, its score is at least `min_score` (default 60) and its application prep (`skills/prep-application`) passes `prep_application.py check`
+- **Only your answers:** every field comes from `~/.joberator/answers.json` (copy `mcp/answers.example.json`), your resume PDF, or the checked prep cover note. Questions are recognised in English and Portuguese; selects and radios take only an offered option that matches strictly; EEO questions decline to self-identify. An unknown required question, "how did you hear", referral and consent questions are asked once and saved in the bank
+- **Review by default:** fill, screenshot, stop before submit (`ready_to_submit`); `submit` re-fills the reviewed answers, clicks submit and marks `submitted` only after a confirmation page. Auto mode submits only forms that needed nothing from you, under a daily cap (default 10)
+- **Never bypassed:** captchas, login walls and email verification codes go to `needs_input`. LinkedIn is never submitted to: a LinkedIn job is routed to the external ATS its public page names, and an Easy Apply job gets an answer sheet to paste
+- Every question, answer, source and screenshot is logged per attempt (`application_attempts`, `application_answers` in `jobs.db`); the outcome report (`kanban.py --report`) splits applications and interviews by apply mode and ATS
+
+Playwright is an **optional** dependency, needed only for auto-apply:
+
+```bash
+mcp/.venv/bin/pip install playwright
+mcp/.venv/bin/python -m playwright install chromium
+```
+
+```bash
+python scripts/apply.py queue
+python scripts/apply.py fill 12             # review: fill + screenshot, no submit
+python scripts/apply.py submit 12           # after you checked the screenshot
+python scripts/apply.py run --mode auto --limit 5
+python scripts/apply.py answers set notice_period "2 weeks"
+```
+
+Settings live under `"auto_apply"` in `~/.joberator/config.json`: `resume_path`, `min_score`, `daily_cap`, `headless` (default true; `--headed` shows the browser), `browser_executable` (optional Chromium path). The browser keeps its profile in `~/.joberator/browser/`. The MCP server offers the same as `apply_queue`, `apply_fill`, `apply_submit` and `apply_set_answer`.
 
 ### Scheduled Searches
 - Set up automated searches from the Settings tab (6h, 12h, daily, 2d, weekly)
@@ -116,11 +142,15 @@ joberator/
     matching.py             # Profile fingerprinting + job scoring
     brazil_scrapers.py      # Gupy + Vagas.com.br scrapers
     tracking.py             # Saved-job schema, status history, outcome report
+    answers.py              # Answer bank, question classifier, strict option matching
+    answers.example.json    # Example answer bank (copy to ~/.joberator/answers.json)
+    auto_apply.py           # Apply queue, Greenhouse/Lever/Ashby form filler, submit
     employer_sources.py     # Greenhouse, Lever, Ashby, We Work Remotely, Remotive
     employers.example.json  # Example company list (copy to ~/.joberator/employers.json)
     requirements.txt
   scripts/
     kanban.py               # Dashboard (search + board + settings)
+    apply.py                # Auto-apply CLI (queue, fill, submit, run, answers)
     install.sh              # One-command installer
 ```
 
@@ -130,6 +160,9 @@ All data is stored locally in `~/.joberator/`:
 - `jobs.db` — SQLite database with saved jobs and statuses
 - `profile.json` — Your synced LinkedIn profile
 - `config.json` — Search defaults and scheduled search configs
+- `answers.json` — Your verified answers for application forms (auto-apply)
+- `applications/` — Application prep, auto-apply screenshots and answer sheets
+- `browser/` — The auto-apply browser profile
 - `employers.json` — Companies and feeds for the Greenhouse, Lever, Ashby, We Work Remotely and Remotive sources
 - `cache/` — Feed responses reused for a few hours (Remotive, We Work Remotely)
 
