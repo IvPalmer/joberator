@@ -1,0 +1,40 @@
+{
+  "_comment": "Copy to ~/.joberator/answers.json and replace every value with your own. Auto-apply fills forms only from this file and a checked prep cover note; a question it cannot map here is asked, then stored under 'questions'.",
+  "answers": {
+    "first_name": "Ana",
+    "last_name": "Example",
+    "email": "ana.example@example.com",
+    "phone": "+55 11 90000-0000",
+    "location": "Sao Paulo, SP, Brazil",
+    "country": "Brazil",
+    "timezone": "America/Sao_Paulo (UTC-3)",
+    "timezone_overlap": "Yes",
+    "citizenship": "Brazilian",
+    "authorized_us": "No",
+    "authorized_brazil": "Yes",
+    "sponsorship": {
+      "remote_contractor": "No",
+      "us_employment": "Yes"
+    },
+    "contractor_ok": "Yes",
+    "remote_ok": "Yes",
+    "relocate": "No",
+    "age_18": "Yes",
+    "salary": {"currency": "USD", "amount": 90000, "period": "year"},
+    "notice_period": "2 weeks",
+    "english_level": "Fluent",
+    "languages": ["Portuguese (native)", "English (fluent)"],
+    "linkedin": "https://www.linkedin.com/in/example",
+    "github": "https://github.com/example",
+    "portfolio": "https://example.com",
+    "current_company": "Example Ltda",
+    "current_title": "Data Engineer",
+    "years_experience": 6,
+    "years_by_technology": {"Python": 6, "SQL": 6, "dbt": 3, "Airflow": 3, "Spark": 2},
+    "how_did_you_hear": "",
+    "referral": "",
+    "background_check": "",
+    "privacy_consent": ""
+  },
+  "questions": {}
+}
