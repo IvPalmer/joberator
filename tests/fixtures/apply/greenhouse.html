@@ -5,7 +5,7 @@
   <h1 class="app-title">Senior Data Engineer</h1>
   <div id="content"><p>Remote (LATAM). Fake posting used by joberator tests.</p></div>
   <div id="application">
-  <form id="application_form" action="thanks.html" method="get" enctype="multipart/form-data">
+  <form id="application_form" action="greenhouse/confirmation/" method="get" enctype="multipart/form-data">
     <div id="main_fields">
       <div class="field"><label for="first_name">First Name <span class="asterisk">*</span></label>
         <input type="text" id="first_name" name="job_application[first_name]" aria-required="true"></div>
@@ -39,12 +39,19 @@
         <label><input type="radio" name="job_application[answers_attributes][5][boolean_value]" value="1"> Yes</label>
         <label><input type="radio" name="job_application[answers_attributes][5][boolean_value]" value="0"> No</label></div>
       <div class="field"><label for="q6">How did you hear about this job?</label>
-        <input type="text" id="q6" name="job_application[answers_attributes][6][text_value]"></div>
+        <input type="text" id="q6" name="job_application[answers_attributes][6][text_value]" value="Employee referral"></div>
+      <div class="field"><label for="q8">Which office would you like to be attached to?</label>
+        <select id="q8" name="job_application[answers_attributes][8][answer_selected_options_attributes][0][question_option_id]">
+          <option value="">--</option><option value="81" selected>Remote - Americas</option><option value="82">Remote - EMEA</option></select></div>
+      <div class="field"><label>What languages do you speak?</label>
+        <label><input type="checkbox" name="lang" value="en" checked> English (fluent)</label>
+        <label><input type="checkbox" name="lang" value="pt"> Portuguese (native)</label>
+        <label><input type="checkbox" name="lang" value="es" checked> Spanish</label></div>
       <div class="field select__container"><label id="q7-label" for="q7">What is your current country of residence? <span class="asterisk">*</span></label>
         <input id="q7" role="combobox" type="text" aria-labelledby="q7-label" aria-required="true" autocomplete="off" aria-expanded="false">
         <input required tabindex="-1" aria-hidden="true" class="requiredInput" value="" style="opacity:0;height:1px">
         <div id="q7-menu" role="listbox" style="display:none">
-          <div role="option">Argentina</div><div role="option">Brazil</div><div role="option">Chile</div></div></div>
+          <div role="option">Argentina</div><div role="option">Brazil (other)</div><div role="option">Brazil</div><div role="option">Chile</div></div></div>
       <!-- the phone widget's country list: always in the DOM, hidden -->
       <ul role="listbox" style="display:none"><li role="option">Brazil+55</li><li role="option">Chile+56</li></ul>
       <script>

@@ -19,6 +19,7 @@ Playwright is optional (pip install playwright; python -m playwright install chr
 imported only when a form is opened.
 """
 import glob
+import hashlib
 import html
 import importlib.util
 import json
@@ -124,7 +125,9 @@ def log_attempt(conn, job_id, action, result, mode=None, ats=None, url=None, rea
 
 def submitted_today(conn) -> int:
     today = datetime.now().date().isoformat()
-    return conn.execute("SELECT COUNT(*) FROM application_attempts WHERE result = 'submitted' AND substr(created_at, 1, 10) = ?",
+    # an unverified click counts too: it may have gone through
+    return conn.execute("SELECT COUNT(*) FROM application_attempts WHERE result IN ('submitted', 'outcome_unknown') "
+                        "AND substr(created_at, 1, 10) = ?",
                         (today,)).fetchone()[0]
 
 
@@ -426,12 +429,6 @@ BLOCKER_JS = r"""
 }
 """
 
-CONFIRM = re.compile(r"thank you for (applying|your (application|interest))|thanks for applying|application (has been |was )?"
-                     r"(submitted|received)|we('ve| have) received your application|candidatura (enviada|recebida)|"
-                     r"obrigad[oa] por se candidatar", re.I)
-CONFIRM_URL = re.compile(r"/(confirmation|thanks|thank[-_]you|submitted|success)\b", re.I)
-
-
 def _open_form(page, url: str, ats: str):
     """Load the form page; follow an embedded ATS iframe. Returns the ATS name or ''."""
     page.set_default_timeout(10000)
@@ -451,66 +448,153 @@ def _open_form(page, url: str, ats: str):
 
 
 def _fill_combobox(page, selector: str, answer):
-    """A react-select style combobox: open it from the keyboard, pick the one matching visible option."""
+    """A react-select style combobox: open it from the keyboard and click the visible option whose
+    text is exactly the matched one (never a substring match)."""
     box = page.locator(selector)
     box.focus()
     page.keyboard.press("ArrowDown")
     page.wait_for_timeout(300)
     visible = page.locator('[role="option"]:visible')
-    options = [o.strip() for o in visible.all_inner_texts() if o.strip()]
-    opt = bank_mod.match_option(answer, options)
+
+    def texts():
+        return [t.strip() for t in visible.all_inner_texts()]
+    options = texts()
+    opt = bank_mod.match_option(answer, [t for t in options if t])
     if opt is None and len(options) > 15 and answer != bank_mod.DECLINE_MARK:  # a long list: search it
         page.keyboard.type(str(answer)[:40])
         page.wait_for_timeout(800)
-        options = [o.strip() for o in visible.all_inner_texts() if o.strip()]
-        opt = bank_mod.match_option(answer, options)
-    if opt is None:
+        options = texts()
+        opt = bank_mod.match_option(answer, [t for t in options if t])
+    if opt is None or options.count(opt) != 1:
         box.fill("")
         page.keyboard.press("Escape")
         return "needs_input", None
-    visible.filter(has_text=opt).first.click()
+    visible.nth(options.index(opt)).click()
     return "filled", opt
 
 
-def _fill_field(page, f: dict, answer, resume_path: str):
-    """Fill one field; returns (outcome, shown_answer)."""
+def _fill_field(page, f: dict, answer):
+    """Fill one field; returns (outcome, answer as it should read back)."""
     sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
     t = f["type"]
     if t == "file":
         page.set_input_files(sel(f["id"]), answer)
         return "filled", os.path.basename(answer)
-    if t in ("select",):
+    if t == "select":
         opt = bank_mod.match_option(answer, f["options"])
-        if opt is None:
+        if opt is None or f["options"].count(opt) != 1:
             return "needs_input", None
         page.select_option(sel(f["id"]), label=opt)
         return "filled", opt
     if t in ("radio", "buttons", "checkbox"):
         labels = [o["label"] for o in f["options"]]
-        wanted = answer if t != "checkbox" else [a.strip() for a in str(answer).split(",")]
-        picks = [bank_mod.match_option(w, labels) for w in (wanted if isinstance(wanted, list) else [wanted])]
-        if not picks or any(p is None for p in picks):
+        wanted = [a.strip() for a in str(answer).split(",")] if t == "checkbox" else [answer]
+        picks = [bank_mod.match_option(w, labels) for w in wanted]
+        if not picks or any(p is None or labels.count(p) != 1 for p in picks):
             return "needs_input", None
-        for p in picks:
-            page.click(sel(next(o["id"] for o in f["options"] if o["label"] == p)), force=True)
-        return "filled", ", ".join(picks)
+        if t == "checkbox":  # set every box explicitly: the picked ones on, every other one off
+            for o in f["options"]:
+                page.set_checked(sel(o["id"]), o["label"] in picks, force=True)
+        else:
+            page.click(sel(next(o["id"] for o in f["options"] if o["label"] == picks[0])), force=True)
+        return "filled", ", ".join(o["label"] for o in f["options"] if o["label"] in picks)
     if t == "checkbox_single":
         yes = bank_mod.fold(answer) in ("yes", "sim", "true", "i agree", "agree")
         no = bank_mod.fold(answer) in ("no", "nao", "false")
         if not (yes or no):
             return "needs_input", None
         page.set_checked(sel(f["options"][0]["id"]), yes, force=True)
-        return "filled", "checked" if yes else "unchecked"
+        return "filled", "checked" if yes else ""
     if t == "combobox":
         return _fill_combobox(page, sel(f["id"]), answer)
     if answer == bank_mod.DECLINE_MARK:  # a free-text self-identification field: leave it empty
-        return ("needs_input", None) if f["required"] else ("skipped", None)
+        return "needs_input", None
     page.fill(sel(f["id"]), str(answer))
     return "filled", str(answer)
 
 
+COMBOBOX_VALUE_JS = r"""
+el => { if (el.value) return el.value.trim(); let c = el;
+  for (let i = 0; i < 5 && c; i++) { c = c.parentElement;
+    const v = c && c.querySelector('[class*="single-value"], [class*="singleValue"]'); if (v) return v.textContent.trim(); }
+  return ''; }
+"""
+BUTTON_ON_JS = r"""el => el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true'
+                        || /(^|[\s_-])(active|selected|checked)\b/i.test(el.className || '')"""
+
+
+def _read_value(page, f: dict, expect=None) -> str:
+    """What the field holds now, as the user would see it ("" for empty or unchecked)."""
+    sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
+    t = f["type"]
+    if t == "file":
+        # some ATSs (Greenhouse) swap the input for a file chip after an upload
+        name = (f.get("name") or "").replace('"', "")
+        for s_ in (sel(f["id"]), f'input[type=file][id="{name}"]', f'input[type=file][name="{name}"]'):
+            if name or s_ == sel(f["id"]):
+                if page.query_selector(s_):
+                    names = page.eval_on_selector(s_, "el => [...el.files].map(x => x.name).join(', ')")
+                    if names:
+                        return names
+        for _ in range(10):  # the chip shows the file name once the upload is processed
+            if expect and expect in page.inner_text("body"):
+                return expect
+            if not expect:
+                break
+            page.wait_for_timeout(500)
+        return ""
+    if t == "select":
+        return page.eval_on_selector(sel(f["id"]), "el => el.selectedIndex >= 0 && el.value !== '' ? "
+                                                   "el.options[el.selectedIndex].text.trim() : ''")
+    if t in ("radio", "checkbox", "checkbox_single"):
+        on = [o["label"] for o in f["options"] if page.is_checked(sel(o["id"]))]
+        return ("checked" if on else "") if t == "checkbox_single" else ", ".join(on)
+    if t == "buttons":
+        return ", ".join(o["label"] for o in f["options"] if page.eval_on_selector(sel(o["id"]), BUTTON_ON_JS))
+    if t == "combobox":
+        return page.eval_on_selector(sel(f["id"]), COMBOBOX_VALUE_JS)
+    if t == "password":
+        return ""
+    return page.input_value(sel(f["id"])).strip()
+
+
+def _clear_field(page, f: dict):
+    """Empty a field the bank has no answer for (an ATS prefill). Radios and buttons cannot be cleared."""
+    sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
+    t = f["type"]
+    if t in ("checkbox", "checkbox_single"):
+        for o in f["options"]:
+            page.set_checked(sel(o["id"]), False, force=True)
+    elif t == "select":
+        if page.eval_on_selector(sel(f["id"]), "el => [...el.options].some(o => o.value === '')"):
+            page.select_option(sel(f["id"]), value="")
+    elif t == "file":
+        page.set_input_files(sel(f["id"]), [])
+    elif t == "combobox":
+        page.focus(sel(f["id"]))
+        page.fill(sel(f["id"]), "")
+        page.keyboard.press("Backspace")
+        page.keyboard.press("Escape")
+    elif t not in ("radio", "buttons", "password"):
+        page.fill(sel(f["id"]), "")
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def fill_page(page, bank: dict, cover_note: str, resume_path: str):
-    """Answer every field on the open form. Returns the field log (list of dicts)."""
+    """Answer every field on the open form, then read every field back.
+
+    Each log entry's "answer" is the field's final value as read back (a file adds its sha256), so
+    the reviewed set covers every field, prefilled ones included. A filled field that does not read
+    back as intended, or a prefill on a field the bank cannot answer that cannot be cleared, or any
+    prefill on a required one, becomes needs_input.
+    """
     log = []
     for f in page.evaluate(EXTRACT_JS):
         question = f.get("label") or f.get("name") or "(unlabelled)"
@@ -531,23 +615,90 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         else:
             answer, source = bank_mod.resolve(question, bank, f["type"], cover_note)
         entry["source"] = source
-        if answer is None:
-            entry["outcome"] = "needs_input" if entry["required"] else "skipped"
-        else:
+        intended = None
+        if answer is not None:
             try:
-                entry["outcome"], entry["answer"] = _fill_field(page, f, answer, resume_path)
+                outcome, intended = _fill_field(page, f, answer)
             except Exception as e:  # noqa: BLE001 - a field we could not operate goes to the human
-                entry["outcome"], entry["source"] = "needs_input", f"{source}; could not fill: {str(e).splitlines()[0][:120]}"
-            if entry["outcome"] == "needs_input" and entry["source"] == source:
-                entry["source"] = f"{source}; no offered option matches '{answer}'"
-            if entry["outcome"] != "filled" and not entry["required"]:
-                entry["outcome"] = "skipped"
+                outcome, source = "needs_input", f"{source}; could not fill: {str(e).splitlines()[0][:120]}"
+            if outcome == "needs_input" and source == entry["source"] and answer != bank_mod.DECLINE_MARK:
+                source = f"{source}; no offered option matches '{answer}'"
+            entry["source"] = source
+        try:
+            value = _read_value(page, f, intended if f["type"] == "file" else None)
+            if intended is None and value:  # a prefill the bank cannot vouch for
+                _clear_field(page, f)
+                value = _read_value(page, f)
+                if value:
+                    entry["source"] = f"{entry['source']}; prefilled '{value[:60]}' that could not be cleared"
+        except Exception as e:  # noqa: BLE001
+            value, entry["source"] = None, f"{entry['source']}; could not read the field back: {str(e).splitlines()[0][:80]}"
+        if intended is not None and value is not None and bank_mod.fold(value) == bank_mod.fold(intended):
+            entry["outcome"] = "filled"
+        elif intended is not None:
+            entry["outcome"] = "needs_input"
+            if value is not None:
+                entry["source"] = f"{entry['source']}; reads back '{value[:60]}', not '{str(intended)[:60]}'"
+                if not entry["required"]:  # an optional field we cannot verify is left empty instead
+                    try:
+                        _clear_field(page, f)
+                        value = _read_value(page, f)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if value == "":
+                        entry["outcome"], entry["source"] = "skipped", entry["source"] + "; cleared"
+        elif value:  # unclearable prefill, or unreadable
+            entry["outcome"] = "needs_input"
+        elif value is None:
+            entry["outcome"] = "needs_input"
+        else:
+            entry["outcome"] = "needs_input" if entry["required"] else "skipped"
+        entry["answer"] = value
+        if f["type"] == "file" and value and answer:
+            entry["answer"] = f"{value} sha256:{_sha256(answer)}"
         log.append(entry)
     return log
 
 
-def _submit_and_verify(page, timeout_ms: int = 20000):
-    """Click the form's submit button; True once a confirmation page shows. (ok, reason)."""
+def review_only(fields) -> list:
+    """Filled answers a person must see before they are sent: generated free text (prep cover
+    note) and converted salaries. Auto mode never submits a form holding one."""
+    return [f for f in fields if f["outcome"] == "filled" and f.get("source")
+            and (f["source"].startswith("prep:") or "converted" in f["source"])]
+
+
+SUCCESS_JS = {
+    "greenhouse": "() => !!document.querySelector('#application_confirmation, [data-testid=\"confirmation\"]')",
+    "lever": "() => false",
+    "ashby": "() => [...document.querySelectorAll('.ashby-application-form-success-container')]"
+             ".some(e => e.offsetParent !== null)",
+}
+SUCCESS_URL = {"greenhouse": re.compile(r"/confirmation/?$"), "lever": re.compile(r"/thanks/?$"), "ashby": None}
+FORM_ERRORS_JS = r"""
+() => { const shown = el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect();
+    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0; };
+  const out = [];
+  for (const el of document.querySelectorAll('[aria-invalid="true"]')) if (shown(el)) out.push('invalid: ' + (el.name || el.id || el.tagName));
+  for (const el of document.querySelectorAll('[role="alert"], .error, .errors, .field-error, .error-message, .helper-text--error, [class*="error-message"], [class*="errorMessage"]')) {
+    const t = (el.innerText || '').trim(); if (t && shown(el)) out.push(t.slice(0, 120)); }
+  return out; }
+"""
+
+
+def _ats_success(page, ats: str) -> bool:
+    url_rx = SUCCESS_URL.get(ats)
+    if url_rx and url_rx.search(urllib.parse.urlparse(page.url).path):
+        return True
+    return bool(page.evaluate(SUCCESS_JS.get(ats, "() => false")))
+
+
+def _submit_and_verify(page, ats: str, timeout_ms: int = 20000):
+    """Click submit and classify the result: ("submitted" | "failed" | "unknown", reason).
+
+    submitted only on the ATS's own success state (Greenhouse /confirmation, Lever /thanks, Ashby's
+    success container) with no form error showing; failed when the form shows errors and no
+    success; unknown otherwise (text alone never counts as success).
+    """
     btn = None
     for cand in page.locator('button[type=submit], input[type=submit], #submit_app, button').all():
         try:
@@ -558,23 +709,28 @@ def _submit_and_verify(page, timeout_ms: int = 20000):
             btn = cand
             break
     if btn is None:
-        return False, "no submit button found"
+        return "failed", "no submit button found (nothing was clicked)"
     btn.click()
-    waited = 0
+    waited, errors = 0, []
     while waited < timeout_ms:
         page.wait_for_timeout(500)
         waited += 500
         try:
-            body = page.inner_text("body")
+            errors = page.evaluate(FORM_ERRORS_JS)
+            success = _ats_success(page, ats)
         except Exception:  # noqa: BLE001 - navigating
             continue
-        if CONFIRM.search(body) or CONFIRM_URL.search(page.url):
-            return True, "confirmation page seen"
-        blocker = page.evaluate(BLOCKER_JS)
+        if success and not errors:
+            return "submitted", f"{ats} confirmation seen"
+        if errors and waited >= 3000 and not success:
+            return "failed", "the form shows errors: " + "; ".join(errors)[:300]
+        try:
+            blocker = page.evaluate(BLOCKER_JS)
+        except Exception:  # noqa: BLE001
+            blocker = ""
         if blocker:
-            return False, f"{blocker} after submit: finish by hand"
-    errors = page.locator('[class*="error"]:visible, [role="alert"]:visible').all_inner_texts()
-    return False, "no confirmation page" + (f"; form errors: {'; '.join(e.strip() for e in errors if e.strip())[:300]}" if errors else "")
+            return "unknown", f"{blocker} after submit"
+    return "unknown", "no confirmation and no form error" + (f" ({'; '.join(errors)[:200]})" if errors else "")
 
 
 # --- fill / submit / run ------------------------------------------------------------------------
@@ -592,27 +748,47 @@ def _screenshot(page, folder, action):
     return path
 
 
+UNKNOWN_OUTCOME = ("submission outcome unknown: check your email and the ATS before anything else; then set the "
+                   "status by hand (applied if it went through, or interested and queue again)")
+
+
+def quarantined(conn, job_id: int) -> bool:
+    """A submit click whose outcome was never verified, since the job was last queued: never retried."""
+    row = conn.execute(
+        "SELECT 1 FROM application_attempts WHERE job_id = ? AND result = 'outcome_unknown' AND id > "
+        "COALESCE((SELECT MAX(id) FROM application_attempts WHERE job_id = ? AND action = 'queue'), 0)",
+        (job_id, job_id)).fetchone()
+    return bool(row)
+
+
 def fill_job(conn, job_id: int, mode: str = "review", settings: dict = None, bank: dict = None,
              context=None, apps_dir: str = None, fetch=fetch_public, url: str = None, submit: bool = False) -> dict:
     """Fill a job's application form. mode review: stop before submit; auto: submit when allowed.
 
-    submit=True is the `submit` command: re-fill, require the same answers as the reviewed fill,
-    then submit. Returns {"job_id", "status", "reason", "screenshot", "fields", "ats", "url"}.
+    submit=True is the `submit` command: re-open the reviewed URL, re-fill, require every field to
+    hold the reviewed value (the resume by sha256), then submit.
+    Returns {"job_id", "status", "reason", "screenshot", "fields", "ats", "url"}.
     """
     settings = settings or load_settings()
     bank = bank if bank is not None else bank_mod.load_bank()
     job = _get_job(conn, job_id)
     action = "submit" if submit else "fill"
-    if submit and job["status"] != "ready_to_submit":
-        return {"job_id": job_id, "status": job["status"], "reason": "submit needs a job in ready_to_submit (fill it first)"}
-    if not submit and job["status"] not in ("queued", "needs_input", "ready_to_submit"):
+    if quarantined(conn, job_id):
+        return {"job_id": job_id, "status": job["status"], "reason": UNKNOWN_OUTCOME}
+    reviewed = None
+    if submit:
+        reviewed = last_attempt(conn, job_id, "fill")
+        if job["status"] != "ready_to_submit" or not reviewed or reviewed["result"] != "ready_to_submit":
+            return {"job_id": job_id, "status": job["status"], "reason": "submit needs a job in ready_to_submit (fill it first)"}
+        url, ats, note = reviewed["url"], reviewed["ats"], ""
+    elif job["status"] not in ("queued", "needs_input", "ready_to_submit"):
         return {"job_id": job_id, "status": job["status"], "reason": "fill needs a queued, needs_input or ready_to_submit job"}
-    prep = prep_status(job_id, apps_dir)
-    folder = job_folder(job, apps_dir)
-    if url:
+    elif url:
         ats, note = detect_ats(url)[0], ""
     else:
         ats, url, note = resolve_apply_url(job, fetch)
+    prep = prep_status(job_id, apps_dir)
+    folder = job_folder(job, apps_dir)
 
     def finish(status, reason, screenshot="", fields=()):
         log_attempt(conn, job_id, action, status, mode, ats, url, reason, screenshot, fields)
@@ -630,6 +806,7 @@ def fill_job(conn, job_id: int, mode: str = "review", settings: dict = None, ban
     if own:
         pw, context = open_browser(settings)
     page = context.new_page()
+    clicked = None
     try:
         found = _open_form(page, url, ats or "")
         ats = ats if ats in SUPPORTED_ATS else (found or None)
@@ -647,24 +824,47 @@ def fill_job(conn, job_id: int, mode: str = "review", settings: dict = None, ban
         if pending:
             return finish("needs_input", "answer needed: " + "; ".join(f"{f['question']} ({f['source']})" for f in pending), shot, fields)
         if submit:
-            before = last_attempt(conn, job_id, "fill")
-            reviewed = {(a["question"], a["answer"]) for a in (before or {}).get("answers", []) if a["outcome"] == "filled"}
-            now = {(f["question"], f["answer"]) for f in fields if f["outcome"] == "filled"}
-            if reviewed != now:
-                return finish("needs_input", "the answers differ from the reviewed fill; fill and review again", shot, fields)
+            before = {(a["question"], a["answer"] or "") for a in reviewed["answers"]}
+            now = {(f["question"], f["answer"] or "") for f in fields}
+            if before != now:
+                changed = sorted(q for q, _ in before ^ now)[:5]
+                return finish("needs_input", "the form differs from the reviewed fill (" + "; ".join(changed)
+                              + "); fill and review again", shot, fields)
         elif mode == "auto":
+            held = review_only(fields)
+            if held:
+                return finish("ready_to_submit", "auto mode never submits generated or converted answers; review: "
+                              + "; ".join(f"{f['question']} ({f['source']})" for f in held), shot, fields)
             if submitted_today(conn) >= settings["daily_cap"]:
                 return finish("ready_to_submit", f"daily cap of {settings['daily_cap']} reached: review and submit by hand", shot, fields)
         else:
             return finish("ready_to_submit", "filled; review the screenshot, then submit", shot, fields)
-        ok, why = _submit_and_verify(page)
-        after = _screenshot(page, folder, "confirmation" if ok else "submit-failed")
-        if ok:
-            return finish("submitted", why, after, fields)
-        return finish("needs_input", f"submit not confirmed: {why}", after, fields)
+        # Record the click before making it: a crash or an unclear result leaves the job quarantined
+        clicked = log_attempt(conn, job_id, action, "outcome_unknown", mode, ats, url,
+                              "submit clicked; outcome not verified yet", shot, fields)
+        set_status(conn, job_id, "needs_input")
+        state, why = _submit_and_verify(page, ats)
+        result, status = {"submitted": ("submitted", "submitted"), "failed": ("submit_failed", "needs_input"),
+                          "unknown": ("outcome_unknown", "needs_input")}[state]
+        reason = why if state != "unknown" else f"{UNKNOWN_OUTCOME} ({why})"
+        conn.execute("UPDATE application_attempts SET result = ?, reason = ? WHERE id = ?", (result, reason, clicked))
+        conn.commit()
+        set_status(conn, job_id, status)
+        after = ""
+        try:
+            after = _screenshot(page, folder, "confirmation" if state == "submitted" else "after-submit")
+            conn.execute("UPDATE application_attempts SET screenshot = ? WHERE id = ?", (after, clicked))
+            conn.commit()
+        except Exception:  # noqa: BLE001 - the outcome is already recorded
+            pass
+        return {"job_id": job_id, "status": status, "reason": reason, "screenshot": after or shot,
+                "fields": fields, "ats": ats, "url": url}
     except PlaywrightMissing:
         raise
     except Exception as e:  # noqa: BLE001 - one broken page must not stop a run
+        if clicked:  # after the click: stays quarantined as outcome_unknown
+            return {"job_id": job_id, "status": "needs_input", "reason": f"{UNKNOWN_OUTCOME} (error: {str(e)[:200]})",
+                    "ats": ats, "url": url}
         log_attempt(conn, job_id, action, "error", mode, ats, url, str(e)[:500])
         return {"job_id": job_id, "status": job["status"], "reason": f"error: {str(e).splitlines()[0][:300]}", "ats": ats, "url": url}
     finally:

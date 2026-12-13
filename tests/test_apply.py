@@ -77,8 +77,8 @@ def add_job(conn, title="Data Engineer", url="https://boards.greenhouse.io/fakec
 def test_classify_english_and_portuguese():
     cases = {
         "First Name *": "first_name", "Sobrenome": "last_name", "Nome completo": "full_name",
-        "Are you legally authorized to work in the United States?": "authorized_us",
-        "Will you now or in the future require sponsorship for employment visa status?": "sponsorship",
+        "Are you legally authorized to work in the United States?": "work_authorization",
+        "Will you now or in the future require sponsorship for employment visa status?": "work_authorization",
         "Pretensão salarial (mensal)": "salary", "Disponibilidade para início": "notice_period",
         "Qual seu nível de inglês?": "english_level", "Are you willing to relocate?": "relocate",
         "Veteran Status": "veteran", "Gênero": "gender", "Você é PcD?": "disability", "Pronouns": "pronouns",
@@ -98,14 +98,28 @@ def test_classify_english_and_portuguese():
 def test_resolve_uses_only_the_bank():
     b = bank()
     assert A.resolve("Email *", b) == ("ana.example@example.com", "bank:email")
-    # sponsorship depends on the question: US employment yes, remote contractor no
+    # authorization and sponsorship only for one named country the bank holds (or the residence country)
     assert A.resolve("Will you require H-1B sponsorship to work in the U.S.?", b)[0] == "Yes"
-    assert A.resolve("Do you require visa sponsorship for this role?", b)[0] == "No"
     assert A.resolve("Are you legally authorized to work in the United States?", b)[0] == "No"
+    assert A.resolve("Do you require visa sponsorship to work in Brazil?", b) == ("No", "bank:work_authorization.brazil.sponsorship")
+    assert A.resolve("Will you require sponsorship to remain in your current location?", b)[0] == "No"
+    for q in ("Do you require visa sponsorship for this role?",            # no country: ambiguous
+              "Do you require visa sponsorship to work in Canada?",        # a country the bank does not hold
+              "Are you authorized to work in the US without sponsorship?",  # two questions in one
+              "Are you authorized to work for us?",                         # "us" is not the US
+              "Can you work in Brazil or Portugal without a visa?"):        # two countries
+        assert A.resolve(q, b)[0] is None, (q, A.resolve(q, b))
     assert A.resolve("How many years of experience with Python?", b) == ("6", "bank:years_by_technology.python")
     assert A.resolve("How many years of experience with Rust?", b)[0] is None  # unknown tech: ask
-    assert A.resolve("Desired salary", b, "number") == ("90000", "bank:salary")
+    # salary: the banked currency only; a number field must name currency and period
     assert A.resolve("Desired salary", b)[0] == "USD 90,000 per year"
+    assert A.resolve("Desired salary", b, "number")[0] is None
+    assert A.resolve("Expected monthly salary in BRL", b, "number")[0] is None
+    assert A.resolve("Pretensão salarial mensal (R$)", b)[0] is None
+    assert A.resolve("Expected annual salary (USD)", b, "number") == ("90000", "bank:salary")
+    # same currency, other period: exact conversion, marked converted (review-only)
+    assert A.resolve("Expected monthly salary (USD)", b, "number") == ("7500", "bank:salary converted year->month")
+    assert A.resolve("Hourly rate in USD", b, "number")[0] is None
     assert A.resolve("Gender", b) == (A.DECLINE_MARK, "default:decline")
     # how did you hear / referral / background check / consent: the human, unless banked
     for q in ("How did you hear about us?", "Were you referred?", "Background check consent", "I agree to the privacy policy"):
@@ -237,7 +251,10 @@ def test_submitted_today_counts_the_cap():
     for _ in range(3):
         AA.log_attempt(conn, j, "submit", "submitted", "review", "greenhouse")
     AA.log_attempt(conn, j, "fill", "ready_to_submit", "review", "greenhouse")
+    AA.log_attempt(conn, j, "submit", "submit_failed", "review", "greenhouse")
     assert AA.submitted_today(conn) == 3
+    AA.log_attempt(conn, j, "submit", "outcome_unknown", "auto", "greenhouse")  # may have gone through
+    assert AA.submitted_today(conn) == 4 and AA.quarantined(conn, j)
 
 
 def test_settings_defaults_and_overrides():
@@ -275,13 +292,16 @@ def serve_fixtures():
 
 
 def browser_tests(settings, base):
-    def job(conn, name):
-        j = add_job(conn, url=f"{base}/{name}.html", status="queued", source=name)
+    def job(conn, name, url=None):
+        j = add_job(conn, url=url or f"{base}/{name}.html", status="queued", source=name)
         make_prep(j)
         return j
 
     def by_q(result):
         return {f["question"].replace("*", "").replace("✱", "").strip(): f for f in result["fields"]}
+
+    def status(conn, j):
+        return conn.execute("SELECT status FROM jobs WHERE id = ?", (j,)).fetchone()[0]
 
     # Greenhouse, review mode: consent checkbox is required and not banked -> needs_input
     conn = new_db()
@@ -296,24 +316,41 @@ def browser_tests(settings, base):
     assert r["status"] == "ready_to_submit", r
     f = by_q(r)
     assert f["First Name"]["answer"] == "Ana" and f["First Name"]["source"] == "bank:first_name"
-    assert f["Resume/CV"]["answer"] == "resume.pdf" and f["Resume/CV"]["source"] == "config:resume_path"
+    assert f["Resume/CV"]["answer"] == f"resume.pdf sha256:{AA._sha256(RESUME)}", f["Resume/CV"]
     assert f["Are you legally authorized to work in the United States?"]["answer"] == "No"
     assert f["Will you now or in the future require sponsorship for employment visa status (e.g. H-1B)?"]["answer"] == "Yes"
     assert f["How many years of experience do you have with Python?"]["answer"] == "6+ years"
     assert f["Are you open to working as an independent contractor?"]["answer"] == "Yes"
     assert f["Cover Letter"]["source"] == "prep:cover_note"
-    assert f["What is your current country of residence?"]["answer"] == "Brazil"  # visible combobox options only
+    # #4: the exact option, not the first one containing the text, and it reads back
+    assert f["What is your current country of residence?"]["answer"] == "Brazil"
     assert "(unlabelled)" not in f and "requiredInput" not in str(r["fields"])
-    assert f["How did you hear about this job?"]["outcome"] == "skipped"  # optional and not banked: left empty
+    # #3: ATS prefills on questions the bank cannot answer are cleared and recorded empty
+    assert f["How did you hear about this job?"]["outcome"] == "skipped" and f["How did you hear about this job?"]["answer"] == ""
+    assert f["Which office would you like to be attached to?"]["answer"] == ""
+    # #5: checkboxes set explicitly: English stays on, Portuguese on, preselected Spanish off
+    assert f["What languages do you speak?"]["answer"] == "English (fluent), Portuguese (native)", f["What languages do you speak?"]
     assert f["Gender"]["answer"] == "Decline To Self Identify" and f["Veteran Status"]["answer"] == "I don't wish to answer"
     assert f["Disability Status"]["answer"] == "I do not want to answer"
     rows = conn.execute("SELECT question, answer, source, outcome FROM application_answers WHERE job_id = ?", (gh,)).fetchall()
     assert any(r_["source"] == "default:decline" for r_ in rows) and len(rows) > 15
-    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (gh,)).fetchone()[0] == "ready_to_submit"
-    # review mode never submits; submit does, and verifies the confirmation page
+    assert status(conn, gh) == "ready_to_submit"
+    # #7: the resume changed after review -> refused
+    with open(RESUME, "ab") as fh:
+        fh.write(b"edited\n")
     r = AA.submit_job(conn, gh, settings=settings, bank=b)
-    assert r["status"] == "submitted" and r["reason"] == "confirmation page seen", r
+    assert r["status"] == "needs_input" and "differs from the reviewed fill" in r["reason"], r
+    r = AA.fill_job(conn, gh, "review", settings, b)
+    assert r["status"] == "ready_to_submit", r
+    r = AA.submit_job(conn, gh, settings=settings, bank=b)
+    assert r["status"] == "submitted" and r["reason"] == "greenhouse confirmation seen", r
     assert AA.submit_job(conn, gh, settings=settings, bank=b)["reason"].startswith("submit needs")
+
+    # #7: submit goes to the reviewed URL, not the job's own one
+    other = job(conn, "x", url=f"{base}/lever.html")
+    assert AA.fill_job(conn, other, "review", settings, b, url=f"{base}/greenhouse.html")["status"] == "ready_to_submit"
+    r = AA.submit_job(conn, other, settings=settings, bank=b)
+    assert r["status"] == "submitted" and r["url"] == f"{base}/greenhouse.html", r
 
     # Lever: unknown required question -> needs_input, answered once -> ready; PT radio ranges
     lv = job(conn, "lever")
@@ -322,25 +359,62 @@ def browser_tests(settings, base):
     assert [p["question"] for p in AA.pending_questions(conn, lv)] == [
         "What is your favourite internal tool at your current job?✱"]
     A.set_answer(b, "Metabase", question="What is your favourite internal tool at your current job?✱")
-    # auto mode, cap already reached (1 submitted today, cap 1) -> falls back to review
-    r = AA.fill_job(conn, lv, "auto", {**settings, "daily_cap": 1}, b)
-    assert r["status"] == "ready_to_submit" and "daily cap" in r["reason"], r
+    # #6: auto mode never submits generated free text (the cover note answers "why Fakeco")
+    r = AA.fill_job(conn, lv, "auto", settings, b)
+    assert r["status"] == "ready_to_submit" and "never submits generated" in r["reason"], r
     f = by_q(r)
     assert f["Quantos anos de experiência com dbt?"]["answer"] == "2 a 4 anos"
     assert f["Full name"]["answer"] == "Ana Example" and f["Why do you want to join Fakeco?"]["source"] == "prep:cover_note"
     assert f["Gender"]["answer"] == "Decline to self-identify"
-    # auto under the cap submits and verifies
-    r = AA.fill_job(conn, lv, "auto", settings, b)
-    assert r["status"] == "submitted", r
-    assert AA.last_attempt(conn, lv)["mode"] == "auto"
+    r = AA.submit_job(conn, lv, settings=settings, bank=b)  # the human reviewed it
+    assert r["status"] == "submitted" and r["reason"] == "lever confirmation seen", r
 
-    # Ashby: yes/no buttons, location text, optional pronouns left empty; auto submit
+    # Ashby: yes/no buttons, optional pronouns left empty; auto submits (nothing generated)
     ab = job(conn, "ashby")
-    r = AA.fill_job(conn, ab, "auto", settings, b)
+    r = AA.fill_job(conn, ab, "auto", {**settings, "daily_cap": 4}, b)
     assert r["status"] == "submitted", r
     f = by_q(r)
-    assert f["Do you require visa sponsorship to work in this role?"]["answer"] == "No"
+    assert f["Will you require visa sponsorship to remain in your current country of residence?"]["answer"] == "No"
     assert f["Pronouns"]["outcome"] == "skipped" and f["Location"]["answer"].startswith("Sao Paulo")
+    # the cap (4 submitted today) sends the next one to review
+    ab2 = job(conn, "ashby")
+    r = AA.fill_job(conn, ab2, "auto", {**settings, "daily_cap": 4}, b)
+    assert r["status"] == "ready_to_submit" and "daily cap" in r["reason"], r
+
+    # #1: a failing screenshot after confirmation does not lose the submission
+    ab3 = job(conn, "ashby")
+    real = AA._screenshot
+    AA._screenshot = lambda page, folder, action: (_ for _ in ()).throw(OSError("disk full")) \
+        if action == "confirmation" else real(page, folder, action)
+    try:
+        r = AA.fill_job(conn, ab3, "auto", settings, b)
+    finally:
+        AA._screenshot = real
+    assert r["status"] == "submitted" and status(conn, ab3) == "submitted", r
+    assert AA.last_attempt(conn, ab3)["result"] == "submitted"
+
+    # #3: a prefilled radio the bank cannot answer cannot be cleared -> needs_input
+    pr = job(conn, "prefilled-radio")
+    r = AA.fill_job(conn, pr, "auto", settings, b)
+    assert r["status"] == "needs_input" and "could not be cleared" in r["reason"], r
+
+    # #9: an error page whose text mentions "application has been received" is not a submission
+    er = job(conn, "gh-errors")
+    r = AA.fill_job(conn, er, "auto", settings, b)
+    assert r["status"] == "needs_input" and r["reason"].startswith("the form shows errors"), r
+    assert AA.last_attempt(conn, er)["result"] == "submit_failed" and not AA.quarantined(conn, er)
+
+    # #1/#9: no ATS success state (only "thank you" text) -> outcome unknown, quarantined, never retried
+    un = job(conn, "gh-unknown")
+    before = AA.submitted_today(conn)
+    r = AA.fill_job(conn, un, "auto", {**settings, "daily_cap": 99}, b)
+    assert r["status"] == "needs_input" and r["reason"].startswith("submission outcome unknown"), r
+    assert AA.quarantined(conn, un) and AA.submitted_today(conn) == before + 1
+    again = AA.fill_job(conn, un, "auto", {**settings, "daily_cap": 99}, b)
+    assert again["reason"].startswith("submission outcome unknown") and "fields" not in again, again
+    AA.set_status(conn, un, "interested")  # the human checked; queueing it again lifts the quarantine
+    AA.queue(conn, {**AA.DEFAULTS, "min_score": 60})
+    assert not AA.quarantined(conn, un)
 
     # captcha -> needs_input, never bypassed
     cp = job(conn, "captcha")
@@ -348,8 +422,8 @@ def browser_tests(settings, base):
     assert r["status"] == "needs_input" and r["reason"].startswith("captcha"), r
 
     rep = tracking.outcome_report(conn)
-    assert {x["key"]: x["applied"] for x in rep["by_apply_mode"]} == {"review": 1, "full-auto": 2}, rep["by_apply_mode"]
-    print("ok browser fixtures (greenhouse, lever, ashby, captcha)")
+    assert {x["key"]: x["applied"] for x in rep["by_apply_mode"]} == {"review": 3, "full-auto": 2}, rep["by_apply_mode"]
+    print("ok browser fixtures (greenhouse, lever, ashby, prefills, errors, unknown outcome, captcha)")
 
 
 if __name__ == "__main__":

@@ -1227,7 +1227,7 @@ def apply_fill(job_id: int, mode: str = "review") -> str:
         job_id: A job in queued, needs_input or ready_to_submit
         mode: review (default) stops before submit and marks ready_to_submit; auto submits only
               when every answer came from the bank or a checked prep, under the daily cap, and
-              only counts it once the confirmation page shows
+              only counts it once the ATS's success state shows; never with the cover note
     Unknown required questions, captchas, login walls and email codes give needs_input: ask the
     user, store the answer with apply_set_answer, then fill again. LinkedIn is never submitted to.
     """
@@ -1240,8 +1240,8 @@ def apply_fill(job_id: int, mode: str = "review") -> str:
 
 @mcp.tool()
 def apply_submit(job_id: int) -> str:
-    """Submit a ready_to_submit job after the user reviewed its screenshot: re-fills the same
-    answers, clicks submit and marks it submitted only when the confirmation page shows."""
+    """Submit a ready_to_submit job after the user reviewed its screenshot: re-opens the reviewed
+    URL, re-fills, refuses on any change, and marks it submitted only on the ATS's success state."""
     import auto_apply
     try:
         return _apply_report(_in_thread(_with_db, auto_apply.submit_job, job_id))

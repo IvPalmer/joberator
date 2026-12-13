@@ -9,14 +9,14 @@
     <input id="_systemfield_email" type="email" required></div>
   <div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title" for="_systemfield_resume">Resume*</label>
     <input id="_systemfield_resume" type="file" required></div>
-  <div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title">Do you require visa sponsorship to work in this role?*</label>
-    <div class="_yesno_x"><button type="button" class="_option" onclick="this.parentNode.dataset.v='Yes';this.classList.add('_active')">Yes</button>
-    <button type="button" class="_option" onclick="this.parentNode.dataset.v='No';this.classList.add('_active')">No</button></div></div>
+  <div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title">Will you require visa sponsorship to remain in your current country of residence?*</label>
+    <div class="_yesno_x"><button type="button" class="_option" onclick="[...this.parentNode.children].forEach(b => b.classList.remove('_active'));this.classList.add('_active')">Yes</button>
+    <button type="button" class="_option" onclick="[...this.parentNode.children].forEach(b => b.classList.remove('_active'));this.classList.add('_active')">No</button></div></div>
   <div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title" for="loc">Location*</label>
     <input id="loc" type="text" required></div>
   <div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title" for="pron">Pronouns</label>
     <input id="pron" type="text"></div>
-  <button type="submit" class="ashby-application-form-submit-button" onclick="document.body.innerHTML='<h2>Thanks for applying!</h2><p>Your application was submitted.</p>'">Submit Application</button>
+  <button type="submit" class="ashby-application-form-submit-button" onclick="document.body.innerHTML='<div class=&quot;ashby-application-form-success-container&quot;><h2>Thanks for applying!</h2></div>'">Submit Application</button>
 </div>
 </div>
 </body></html>
