@@ -295,8 +295,9 @@ def test_required_skills_weigh_more_than_nice_ones():
     f = fp(location="Brazil", skills=["Python", "SQL", "Airflow"])
     _, _, bd = score_job(POSTING_EN, "Data Engineer", f)
     assert bd["required_skills"] == ["python", "sql", "airflow", "dagster"], bd
-    assert bd["missing_required"] == ["dagster"] and bd["missing_nice"] == ["dbt", "kafka", "snowflake", "looker"]
-    assert bd["points"]["required"] == 11 and bd["points"]["nice"] == 0 and bd["score_version"] == SCORE_VERSION
+    # "Airflow or Dagster" asks for one of them: having Airflow covers it
+    assert bd["missing_required"] == [] and bd["missing_nice"] == ["dbt", "kafka", "snowflake", "looker"], bd
+    assert bd["points"]["required"] == 15 and bd["points"]["nice"] == 0 and bd["score_version"] == SCORE_VERSION
     # the same skills: having the required ones beats having the nice ones
     has_required = score_job(POSTING_PT, "x", fp(skills=["Python", "SQL", "AWS"]))
     has_nice = score_job(POSTING_PT, "x", fp(skills=["Databricks", "Power BI", "Spark"]))
@@ -304,6 +305,20 @@ def test_required_skills_weigh_more_than_nice_ones():
     assert has_nice[2]["missing_required"] == ["python", "sql", "aws"] and has_nice[2]["missing_nice"] == []
     # the score is the sum of its parts
     assert sum(bd["points"].values()) == score_job(POSTING_EN, "Data Engineer", f)[0]
+
+
+def test_alternatives_are_one_requirement():
+    f = fp(location="Brazil", skills=["Python", "Dagster"])
+    for posting in ["Requirements:\n- Experience with Airflow or Dagster\n- Python",
+                    "Requirements:\n- An orchestrator (e.g. Airflow, Dagster)\n- Python",
+                    "Requirements:\n- Orchestration tools such as Airflow, Prefect and Dagster\n- Python",
+                    "Requisitos:\n- Airflow ou Dagster\n- Python", "Requirements:\n- Airflow/Dagster\n- Python"]:
+        bd = score_job(posting, "x", f)[2]
+        assert bd["missing_required"] == [] and bd["points"]["required"] == 15, (posting, bd)
+    # none of the alternatives: each is reported missing; a plain list still needs every item
+    bd = score_job("Requirements:\n- Airflow or Prefect\n- Python, SQL and Kafka", "x", f)[2]
+    assert bd["missing_required"] == ["sql", "airflow", "kafka"], bd
+    assert bd["points"]["required"] == round(15 * 1 / 4), bd
 
 
 def test_gupy_keeps_the_whole_description():

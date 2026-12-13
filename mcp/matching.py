@@ -564,6 +564,42 @@ def skills_in(text: str) -> list:
     return [name for name, forms in _SKILLS.items() if any(has_term(f, text) for f in forms)]
 
 
+# A list of examples ("e.g. Airflow, Dagster", "such as ...", "como ..."), to the end of its clause.
+_EXAMPLES = re.compile(r"(?:\be\.g\.|\bsuch as|\bfor example|\bpor exemplo|\bcomo|\bex\.)[:,]?\s*(.*?)(?=[;)\n]|\.(?:\s|$)|$)")
+_OR_GAP = re.compile(r"\s*,?\s*(?:\bor\b|\bou\b|/)\s*")
+
+
+def skill_groups(text: str) -> list:
+    """The known skills a folded text names, as groups any one of which meets the requirement.
+
+    "Airflow or Dagster", "Airflow/Dagster", "Airflow ou Dagster", "Python, Scala or Java" and the
+    examples after "e.g." or "such as" are one group each; every other skill is a group of its own.
+    """
+    spans = sorted((m.start(), m.end(), name) for name, forms in _SKILLS.items() for f in forms
+                   for m in re.finditer(rf"(?<![\w+#&]){re.escape(f)}{'s?' if len(f) > 3 else ''}(?![\w+#&])", text))
+    groups, used = [], set()
+    for ex in _EXAMPLES.finditer(text):
+        inside = [i for i, (start, _, _) in enumerate(spans) if ex.start(1) <= start < ex.end(1) and i not in used]
+        if inside:
+            groups.append([spans[i][2] for i in inside])
+            used.update(inside)
+    run, joined = [], False
+    for i, span in enumerate(spans + [None]):
+        gap = text[run[-1][1]:span[0]] if run and span else None
+        if span and i not in used and gap is not None and (_OR_GAP.fullmatch(gap) or re.fullmatch(r"\s*,\s*", gap)):
+            joined = joined or bool(_OR_GAP.fullmatch(gap))
+            run.append(span)
+            continue
+        groups += [[s[2] for s in run]] if joined else [[s[2]] for s in run]
+        run, joined = ([span], False) if span and i not in used else ([], False)
+    unique = []
+    for g in groups:
+        g = list(dict.fromkeys(g))
+        if g not in unique:
+            unique.append(g)
+    return unique
+
+
 def score_job(job_text: str, job_title: str, fp: dict, location: str = "", source: str = "") -> tuple:
     """Score a job against the profile fingerprint. Returns (score, pct, breakdown).
 
@@ -638,15 +674,21 @@ def score_job(job_text: str, job_title: str, fp: dict, location: str = "", sourc
     parts = split_requirements(job_text)
     required = skills_in(parts["required"])
     nice = [s for s in skills_in(parts["nice"]) if s not in required]
+    req_groups = skill_groups(parts["required"])
+    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"])) if g]
 
-    def missing(names):
-        return [n for n in names if not any(has_term(f, have) for f in _SKILLS[n])]
-    breakdown["missing_required"] = missing(required)
-    breakdown["missing_nice"] = missing(nice)
+    def met(group):  # "Airflow or Dagster" is met by either
+        return any(has_term(f, have) for n in group for f in _SKILLS[n])
+
+    def missing(names, groups):
+        unmet = {n for g in groups if not met(g) for n in g}
+        return [n for n in names if n in unmet]
+    breakdown["missing_required"] = missing(required, req_groups)
+    breakdown["missing_nice"] = missing(nice, nice_groups)
     breakdown["required_skills"] = required
     breakdown["requirements_sectioned"] = parts["sectioned"]
-    req_score = round(15 * (len(required) - len(breakdown["missing_required"])) / len(required)) if required else 0
-    nice_score = round(5 * (len(nice) - len(breakdown["missing_nice"])) / len(nice)) if nice else 0
+    req_score = round(15 * sum(map(met, req_groups)) / len(req_groups)) if req_groups else 0
+    nice_score = round(5 * sum(map(met, nice_groups)) / len(nice_groups)) if nice_groups else 0
 
     breakdown["points"] = {"skills": skill_score, "techs": tech_score, "title": title_score,
                            "seniority": seniority_score, "domain": domain_score, "years": exp_score,
