@@ -167,6 +167,117 @@ def test_scheduler_saves_matches_and_records_the_run():
     assert on["last_run"] and not off.get("last_run") and on["id"] != off["id"]
 
 
+def test_old_database_is_migrated_and_keeps_its_rows():
+    import sqlite3
+    import tracking
+    path = os.path.join(tempfile.mkdtemp(), "old.db")
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    company TEXT NOT NULL, location TEXT, url TEXT, salary TEXT, source TEXT, description TEXT,
+                    status TEXT DEFAULT 'interested', created_at TIMESTAMP, updated_at TIMESTAMP)""")
+    conn.execute("INSERT INTO jobs (title, company, source, status) VALUES ('Old', 'Acme', 'linkedin', 'rejected')")
+    conn.commit()
+    added = tracking.ensure_schema(conn)
+    assert added == list(tracking.JOB_COLUMNS), added
+    assert tracking.ensure_schema(conn) == []  # a second start changes nothing
+    row = conn.execute("SELECT title, status, score, resume_variant FROM jobs").fetchone()
+    assert row == ("Old", "rejected", None, None), row
+    # saved before history existed and rejected: it was applied to
+    assert tracking.outcome_report(conn)["totals"] == {"applied": 1, "interviews": 0, "rate": 0.0}
+    conn.close()
+
+
+def test_status_history_and_outcome_report():
+    for job in kanban.get_jobs():
+        kanban.delete_job(job["id"])
+    result = {"title": "T", "company": "C", "score": 72,
+              "breakdown": {"score_version": 2, "eligibility": {"status": "eligible", "evidence": "LATAM"}}}
+
+    def save(url, source, **extra):
+        body = {**kanban.tracking_fields(result), "title": "T", "url": url, "source": source, **extra}
+        status, made = call("POST", "/api/jobs", body)
+        assert status == 200, made
+        return f"/api/jobs/{made['id']}"
+    a = save("https://e.com/a", "linkedin")
+    b = save("https://e.com/b", "linkedin", score=35)
+    c = save("https://e.com/c", "gupy", eligibility="bogus", score="99")  # invalid values are dropped
+    for path, steps in [(a, ["applied", "interviewing"]), (b, ["applied", "rejected"]), (c, ["rejected"])]:
+        for step in steps:
+            assert call("PATCH", path, {"status": step})[0] == 200
+    assert call("PATCH", a, {"resume_variant": "data-eng-v2"})[0] == 200
+    jobs = {j["url"]: j for j in kanban.get_jobs()}
+    assert jobs["https://e.com/a"]["eligibility"] == "eligible" and jobs["https://e.com/a"]["score_version"] == 2
+    assert jobs["https://e.com/c"]["eligibility"] is None and jobs["https://e.com/c"]["score"] is None
+    import sqlite3
+    conn = sqlite3.connect(kanban.DB_PATH)
+    history = conn.execute("SELECT from_status, to_status FROM status_history WHERE job_id = ? ORDER BY id",
+                           (int(a.split("/")[-1]),)).fetchall()
+    conn.close()
+    assert history == [(None, "interested"), ("interested", "applied"), ("applied", "interviewing")], history
+    status, report = call("GET", "/api/report/outcomes")
+    assert status == 200
+    # c went from interested straight to rejected: never applied
+    assert report["totals"] == {"applied": 2, "interviews": 1, "rate": 0.5}, report
+    assert report["by_source"] == [{"key": "linkedin", "applied": 2, "interviews": 1, "rate": 0.5}], report
+    assert {r["key"]: r["interviews"] for r in report["by_score_band"]} == {"v2 60-79": 1, "v2 0-39": 0}
+    assert {r["key"] for r in report["by_resume_variant"]} == {"data-eng-v2", "none"}
+    for job in kanban.get_jobs():
+        kanban.delete_job(job["id"])
+
+
+def run_scheduler_once(run_search, ticks=1):
+    import time
+
+    class Stop(BaseException):
+        pass
+    left = iter([None] * ticks)
+
+    def sleep(_):
+        if next(left, Stop) is Stop:
+            raise Stop
+    real = time.sleep, kanban.run_search
+    time.sleep, kanban.run_search = sleep, run_search
+    try:
+        kanban.run_cron_scheduler()
+    except Stop:
+        pass
+    finally:
+        time.sleep, kanban.run_search = real
+
+
+def test_scheduler_records_a_failed_run_as_failed():
+    kanban.save_config({**kanban.load_config(), "cron_jobs": [
+        {"id": "f", "name": "f", "enabled": True, "schedule": "daily", "last_run": None, "search_params": {}}]})
+    runs = []
+
+    def dead(params):
+        runs.append(1)
+        return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 0, "error": "429"},
+                                                    {"query": "x (gupy)", "count": 0, "error": "503"}]}
+    run_scheduler_once(dead, ticks=2)
+    cron = kanban.load_config()["cron_jobs"][0]
+    assert cron["last_run"] is None and "every board failed" in cron["last_error"] and cron["last_attempt"], cron
+    assert len(runs) == 1  # the next minute does not retry it
+    # the page saving the config keeps what the scheduler recorded
+    page = kanban.load_config()
+    page["cron_jobs"][0].update(last_attempt=None, last_error=None, name="renamed")
+    kanban.save_config_from_page(page)
+    assert kanban.load_config()["cron_jobs"][0]["last_error"] == cron["last_error"]
+
+    # an hour later it is retried; one board down still counts as a run, with the error shown
+    stored = kanban.load_config()
+    stored["cron_jobs"][0]["last_attempt"] = "2000-01-01T00:00:00"
+    kanban.save_config(stored)
+
+    def partial(params):
+        return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 3},
+                                                    {"query": "x (gupy)", "count": 0, "error": "503"}]}
+    run_scheduler_once(partial)
+    cron = kanban.load_config()["cron_jobs"][0]
+    assert cron["last_run"] == cron["last_attempt"] and cron["last_error"] == "x (gupy): 503", cron
+    kanban.save_config({**kanban.load_config(), "cron_jobs": []})
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

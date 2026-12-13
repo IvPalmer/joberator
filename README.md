@@ -112,6 +112,7 @@ joberator/
     linkedin_auth.py        # Chrome cookie extraction + decryption
     matching.py             # Profile fingerprinting + job scoring
     brazil_scrapers.py      # Gupy + Vagas.com.br scrapers
+    tracking.py             # Saved-job schema, status history, outcome report
     requirements.txt
   scripts/
     kanban.py               # Dashboard (search + board + settings)

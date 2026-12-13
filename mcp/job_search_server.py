@@ -23,6 +23,7 @@ from linkedin_auth import (
     clear_session,
     open_linkedin_in_browser,
 )
+from tracking import ensure_schema
 from matching import (
     build_profile_fingerprint as _build_profile_fingerprint,
     generate_search_queries as _generate_search_queries,
@@ -50,26 +51,10 @@ VALID_STATUSES = [
 
 
 def init_db():
-    """Create the ~/.joberator directory and jobs table if they don't exist."""
+    """Create the ~/.joberator directory and the jobs tables, adding missing columns."""
     os.makedirs(DB_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            company TEXT NOT NULL,
-            location TEXT,
-            url TEXT,
-            salary TEXT,
-            source TEXT,
-            description TEXT,
-            notes TEXT,
-            status TEXT DEFAULT 'interested',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
+    ensure_schema(conn)
     conn.close()
 
 
