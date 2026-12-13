@@ -363,6 +363,13 @@ def test_alternatives_are_one_requirement():
     assert bd["required_skills"] == ["prefect"] and bd["points"]["required"] == 15, bd
     bd = score_job("Requirements:\n- Python\n- ClickHouse", "x", fp(skills=["ClickHouse"]))[2]
     assert bd["missing_required"] == ["python"] and bd["points"]["required"] == 8, bd
+    # techs from the experience text meet an alternative too, but are no requirement on their own
+    for summary, posting in [("Built data platforms using Oracle", "Requirements:\n- Experience with PostgreSQL or Oracle"),
+                             ("Cached sessions in Redis", "Requirements:\n- MongoDB or Redis")]:
+        bd = score_job(posting, "x", fp(summary=summary))[2]
+        assert bd["missing_required"] == [] and bd["points"]["required"] == 15, (posting, bd)
+    bd = score_job("Requirements:\n- Oracle\n- Python", "x", fp(summary="Built data platforms using Oracle"))[2]
+    assert bd["required_skills"] == ["python"] and bd["points"]["required"] == 0, bd
     # profile names holding a known skill are that skill
     bd = score_job("Requirements:\n- Airflow\n- SQL", "x", fp(skills=["Apache Airflow", "SQL Server"]))[2]
     assert bd["required_skills"] == ["sql", "airflow"] and bd["points"]["required"] == 15, bd
