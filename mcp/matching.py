@@ -215,7 +215,7 @@ _PLACES = r"(?:[a-z]+(?:,| or| and|/) ?){0,3}"  # "in the US, Canada or LATAM": 
 
 def _hiring_in(place: str) -> str:
     """Strong phrases that open the role to applicants in a place."""
-    return (rf"\bopen to (?:{_WHO} )?(?:(?:based|located|residing) )?(?:in|from) (?:the )?{_PLACES}(?:{place})\b"
+    return (rf"\bopen to (?:{_WHO} )?(?:(?:based|located|residing) )?(?:(?:in|from) )?(?:the )?{_PLACES}(?:{place})\b"
             rf"|\bhiring (?:in|from|across) (?:the )?{_PLACES}(?:{place})\b"
             rf"|\b(?:{_WHO} |you )?(?:must|should|need to) (?:be (?:based|located)|reside|live) in (?:the )?{_PLACES}(?:{place})\b"
             rf"|\b{_WHO} (?:based|located|residing) in (?:the )?{_PLACES}(?:{place})\b"
@@ -265,6 +265,21 @@ def _quote(text: str, pattern: str) -> str:
     return ""
 
 
+_NEGATION = re.compile(r"\b(?:not|no|cannot|can't|unable|never|nao|nem)\b")
+
+
+def _negated_opening(text: str) -> str:
+    """The sentence where a Brazil or LATAM opening is negated earlier in its clause ("we are not
+    hiring in Brazil"), or "": a negated opening closes the role."""
+    for sentence in _sentences(text):
+        folded = fold(sentence)
+        for _, pattern in _OPEN_TO_BRAZIL[:2]:
+            for m in re.finditer(pattern, folded):
+                if _NEGATION.search(re.split(r"[,;:]", folded[:m.start()])[-1]):
+                    return sentence.strip()[:200]
+    return ""
+
+
 def eligibility(text: str, title: str = "", location: str = "", source: str = "", home: str = "") -> dict:
     """Whether someone living in Brazil can take the job, with the text that says so.
 
@@ -279,7 +294,7 @@ def eligibility(text: str, title: str = "", location: str = "", source: str = ""
     blocker = work_auth_blocker(full, home)
     if blocker:
         return {"status": "excluded", "evidence": blocker, "signals": ["restricted to another country"]}
-    closed = _quote(full, _NOT_BRAZIL)
+    closed = _quote(full, _NOT_BRAZIL) or _negated_opening(full)
     if closed:
         return {"status": "excluded", "evidence": closed, "signals": ["not open to Brazil"]}
     evidence = ""
