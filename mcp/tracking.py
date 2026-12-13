@@ -88,8 +88,10 @@ def outcome_report(conn) -> dict:
     """Applications and interviews by source, score band and resume variant.
 
     A job counts as applied once it reached applied, interviewing or offered (current status, or
-    any from or to status in its history, so applied -> archived still counts), and as an interview once it reached interviewing or offered. A rejected job saved
-    before history existed (its history does not start at the save) counts as applied.
+    any from or to status in its history, so applied -> archived still counts), and as an
+    interview once it reached interviewing or offered. A job rejected at any point that was saved
+    before history existed (its history does not start at the save) counts as applied, also after
+    it moves on (rejected -> archived).
     """
     reached, tracked = {}, set()
     for job_id, before, status in conn.execute("SELECT job_id, from_status, to_status FROM status_history"):
@@ -101,7 +103,7 @@ def outcome_report(conn) -> dict:
     rows = conn.execute("SELECT id, status, source, score, score_version, resume_variant FROM jobs")
     for job_id, status, source, score, version, variant in rows:
         statuses = reached.get(job_id, set()) | {status}
-        applied = bool(statuses & _APPLIED) or (status == "rejected" and job_id not in tracked)
+        applied = bool(statuses & _APPLIED) or ("rejected" in statuses and job_id not in tracked)
         if not applied:
             continue
         interview = bool(statuses & _INTERVIEW)

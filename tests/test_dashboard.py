@@ -268,6 +268,17 @@ def test_outcomes_count_stages_a_job_has_left():
     # even without the baseline row, the stage a job moved from counts
     conn.execute("DELETE FROM status_history WHERE from_status = to_status")
     assert tracking.outcome_report(conn)["totals"] == {"applied": 2, "interviews": 1, "rate": 0.5}
+    # a legacy rejected job (applied before history existed) still counts once archived
+    conn.execute("INSERT INTO jobs (title, company, source, status) VALUES ('Old', 'Acme', 'linkedin', 'interested')")
+    conn.execute("UPDATE jobs SET status = 'rejected' WHERE id = 4")  # saved after history: never applied
+    conn.execute("DELETE FROM status_history")
+    conn.execute("INSERT INTO status_history (job_id, from_status, to_status) VALUES (2, 'rejected', 'rejected')")
+    conn.execute("UPDATE jobs SET status = 'archived' WHERE id = 2")
+    conn.execute("INSERT INTO status_history (job_id, from_status, to_status) VALUES (4, NULL, 'interested')")
+    conn.execute("INSERT INTO status_history (job_id, from_status, to_status) VALUES (4, 'interested', 'rejected')")
+    conn.execute("UPDATE jobs SET status = 'archived' WHERE id IN (1, 4)")
+    report = tracking.outcome_report(conn)["totals"]
+    assert report["applied"] == 1, report  # job 2 only: job 1's history is gone, job 4 never applied
     conn.close()
 
 
