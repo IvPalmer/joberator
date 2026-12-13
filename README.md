@@ -147,3 +147,53 @@ Click "Always Allow" when prompted to grant access to Chrome Safe Storage.
 ## LinkedIn Is Read-Only
 
 Joberator only reads from LinkedIn: your profile (for matching) and job listings. It does not write to your profile or send messages through the Voyager API: programmatic writes break LinkedIn's terms of service and risk an account ban. Edit your profile yourself on linkedin.com, then re-run the profile sync.
+
+## Measuring the ranking
+
+Export a private labelling sheet, label roughly 150 jobs `good`, `bad`, or `skip`,
+then measure the current profile and scorer offline:
+
+```bash
+python scripts/evaluate.py export --search "data engineer;analytics engineer" --sites linkedin,indeed,gupy --per-query 75
+python scripts/evaluate.py report --labels ~/.joberator/eval/jobs.csv
+python scripts/evaluate.py report --labels ~/.joberator/eval/jobs.csv --split holdout --json > ~/.joberator/eval/holdout.json
+python scripts/evaluate.py compare --labels ~/.joberator/eval/jobs.csv --baseline ~/.joberator/eval/other.json --split all --json
+```
+
+`export --out <csv>` defaults to `~/.joberator/eval/jobs.csv`, refuses every git
+work tree (including symlinks and ignored directories), and refuses overwrites.
+It reads the saved-job DB without migrations or writes. `--search` runs each
+semicolon-separated query through the dashboard's `run_search(params)` with the
+configured search defaults; `--sites` overrides its comma-separated boards and
+`--per-query` requests results per board/query (default 75). Live search needs the
+dashboard's installed dependencies and network; export without `--search`, reports,
+and comparisons use only stdlib. Search errors are reported, including board warnings.
+Evaluation searches skip run/seen-state writes and the dashboard's 50-result cap.
+Results are combined with saved jobs and deduplicated by URL, with saved jobs taking
+precedence. IDs are saved job IDs or SHA-256 URL hashes. Posting text and location
+stay in the private CSV for subsequent offline re-scoring. More queries may be
+needed to reach 150 unique jobs; requested counts are not guaranteed.
+
+The ID hash assigns about one third to `holdout` (roughly 50 of 150), the rest to
+`dev`. Keep these assignments and holdout labels fixed. Blank/skip labels are
+ignored; reports re-score good/bad rows from the CSV text with the current
+`~/.joberator/profile.json`, ignoring old exported scores. Default split is dev.
+Thresholds use the scorer's rounded percentage of its maximum score. The best
+threshold maximizes dev F1 (ties choose the lower threshold); its holdout result
+is always reported, never used for selection. With no dev labels it is undefined.
+
+Precision@10/@20 rank eligible and uncertain jobs by score, breaking ties by ID;
+the denominator is the number available up to K, shown as `n@K`. Excluded jobs
+are counted separately and never selected, but good excluded jobs count as missed
+positives in threshold recall/F1. Undefined ratios are `null`/`n/a`. The confusion
+table cross-tabulates fit labels against eligibility; fit labels alone do not
+establish eligibility ground truth. This measures the labelled sample, so include
+low-score and excluded jobs rather than labelling only saved favourites.
+
+A baseline can be a prior `report --json` with the same labels and split, or an
+external ranking such as `{"ranked_ids": ["12", "5", "<sha256-url-hash>"]}` (a bare list
+also works). IDs must be unique and labelled good/bad. Rankings are filtered to
+the requested split and current eligibility; missing IDs are not ranked, and
+`ranked` versus `rankable` exposes coverage. Compare precision deltas alongside
+coverage and sample counts. Keep exports, labels, and report JSON outside this
+public repository.
