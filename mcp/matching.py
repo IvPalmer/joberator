@@ -578,14 +578,22 @@ _EXAMPLES = re.compile(r"(?:\be\.g\.|\bsuch as|\bfor example|\bpor exemplo|\bcom
 _OR_GAP = re.compile(r"\s*,?\s*(?:\bor\b|\bou\b|/)\s*")
 
 
-def skill_groups(text: str) -> list:
+def skill_groups(text: str, extra=()) -> list:
     """The known skills a folded text names, as groups any one of which meets the requirement.
 
     "Airflow or Dagster", "Airflow/Dagster", "Airflow ou Dagster", "Python, Scala or Java" and the
     examples after "e.g." or "such as" are one group each; every other skill is a group of its own.
+    extra: more folded terms (the candidate's own skills) that can be an alternative in a group
+    ("Airflow or Prefect"); a group of only extra terms is dropped.
     """
-    spans = sorted((m.start(), m.end(), name) for name, forms in _SKILLS.items() for f in forms
+    vocab = {**{t: [t] for t in extra if t.strip()}, **_SKILLS}
+    found = sorted((m.start(), -m.end(), name not in _SKILLS, name) for name, forms in vocab.items() for f in forms
                    for m in re.finditer(rf"(?<![\w+#&]){re.escape(f)}{'s?' if len(f) > 3 else ''}(?![\w+#&])", text))
+    spans, end = [], 0
+    for start, neg_end, _, name in found:  # overlapping matches: the longest, then the known skill
+        if start >= end:
+            spans.append((start, -neg_end, name))
+            end = -neg_end
     groups, used = [], set()
     for ex in _EXAMPLES.finditer(text):
         inside = [i for i, (start, _, _) in enumerate(spans) if ex.start(1) <= start < ex.end(1) and i not in used]
@@ -604,7 +612,7 @@ def skill_groups(text: str) -> list:
     unique = []
     for g in groups:
         g = list(dict.fromkeys(g))
-        if g not in unique:
+        if g not in unique and any(n in _SKILLS for n in g):
             unique.append(g)
     return unique
 
@@ -683,11 +691,13 @@ def score_job(job_text: str, job_title: str, fp: dict, location: str = "", sourc
     parts = split_requirements(job_text)
     required = skills_in(parts["required"])
     nice = [s for s in skills_in(parts["nice"]) if s not in required]
-    req_groups = skill_groups(parts["required"])
-    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"])) if g]
+    own = [fold(t) for t in fp["skills"] + fp["desc_techs"]]
+    req_groups = skill_groups(parts["required"], own)
+    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"], own))
+                   if any(n in _SKILLS for n in g)]
 
     def met(group):  # "Airflow or Dagster" is met by either
-        return any(has_term(f, have) for n in group for f in _SKILLS[n])
+        return any(has_term(f, have) for n in group for f in _SKILLS.get(n, [n]))
 
     def missing(names, groups):
         unmet = {n for g in groups if not met(g) for n in g}

@@ -326,6 +326,14 @@ def test_alternatives_are_one_requirement():
                     "Requisitos:\n- Airflow ou Dagster\n- Python", "Requirements:\n- Airflow/Dagster\n- Python"]:
         bd = score_job(posting, "x", f)[2]
         assert bd["missing_required"] == [] and bd["points"]["required"] == 15, (posting, bd)
+    # an alternative the dictionary does not know still meets the group when the profile has it
+    for skills, posting in [(["Prefect"], "Requirements:\n- Experience with Airflow or Prefect"),
+                            (["ClickHouse"], "Requirements:\n- Snowflake or ClickHouse")]:
+        bd = score_job(posting, "x", fp(location="Brazil", skills=skills))[2]
+        assert bd["missing_required"] == [] and bd["points"]["required"] == 15, (posting, bd)
+    # profile skills alone are not requirements
+    bd = score_job("Requirements:\n- Python\n- ClickHouse", "x", fp(skills=["ClickHouse"]))[2]
+    assert bd["missing_required"] == ["python"] and bd["points"]["required"] == 0, bd
     # none of the alternatives: each is reported missing; a plain list still needs every item
     bd = score_job("Requirements:\n- Airflow or Prefect\n- Python, SQL and Kafka", "x", f)[2]
     assert bd["missing_required"] == ["sql", "airflow", "kafka"], bd
