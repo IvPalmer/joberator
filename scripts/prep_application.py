@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import unicodedata
 
@@ -108,6 +109,25 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:60] or "job"
 
 
+def refuse_repo_path(path: str):
+    """Exit unless writing to path keeps the files out of every git work tree.
+
+    Symlinks are resolved first. Inside a work tree, only a gitignored job-applications/ folder is allowed.
+    """
+    real = os.path.realpath(path)
+    top = real
+    while not os.path.exists(os.path.join(top, ".git")):
+        if os.path.dirname(top) == top:
+            return
+        top = os.path.dirname(top)
+    rel = os.path.relpath(real, top)
+    if "job-applications" in rel.split(os.sep)[:-1] and subprocess.run(
+            ["git", "-C", top, "check-ignore", "-q", rel], capture_output=True).returncode == 0:
+        return
+    raise SystemExit(f"Refusing to write inside the git work tree {top}; use ~/.joberator/applications "
+                     "or a gitignored job-applications/ folder")
+
+
 def cmd_facts(args):
     if args.job_id is not None:
         job = load_job(args.db, args.job_id)
@@ -128,10 +148,7 @@ def cmd_facts(args):
     desc = job.get("description") or ""
     name = "-".join(x for x in (str(job["id"]) if job.get("id") else "", slug(f"{job.get('company') or ''} {job.get('title') or ''}")) if x)
     out = os.path.abspath(os.path.join(args.out_dir, name))
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if out.startswith(repo + os.sep) and not out.startswith(os.path.join(repo, "job-applications") + os.sep):
-        raise SystemExit("Refusing to write inside the public repo; use ~/.joberator/applications "
-                         "or the gitignored job-applications/ folder")
+    refuse_repo_path(out)
     os.makedirs(out, exist_ok=True)
     data = {
         "job": {k: job.get(k) for k in ("id", "title", "company", "location", "url", "status", "description")},

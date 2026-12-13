@@ -193,6 +193,31 @@ def test_facts_and_check_commands():
         assert "Refusing" in str(e)
 
 
+def test_repo_guard_resolves_links_and_covers_any_work_tree():
+    import subprocess
+    repo = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    with open(os.path.join(repo, ".gitignore"), "w") as f:
+        f.write("job-applications/\ntmp/\n")
+    link = os.path.join(TMP, "looks-private")
+    os.symlink(os.path.join(repo, "docs"), link)
+    for out in [os.path.join(repo, "docs", "x"), os.path.join(link, "x"), os.path.join(repo, "tmp", "x")]:
+        try:
+            prep.refuse_repo_path(out)
+            raise AssertionError(f"allowed {out}")
+        except SystemExit as e:
+            assert "Refusing" in str(e), e
+    prep.refuse_repo_path(os.path.join(repo, "job-applications", "1-acme"))  # gitignored: fine
+    prep.refuse_repo_path(os.path.join(TMP, "applications", "1-acme"))  # outside any repo: fine
+    with open(os.path.join(repo, ".gitignore"), "w") as f:
+        f.write("")
+    try:
+        prep.refuse_repo_path(os.path.join(repo, "job-applications", "1-acme"))
+        raise AssertionError("allowed a job-applications/ folder that git would commit")
+    except SystemExit:
+        pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
