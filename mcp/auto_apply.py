@@ -88,12 +88,13 @@ def ensure_apply_schema(conn):
             source TEXT,                   -- bank:<key> | bank:question | prep:cover_note | default:decline | config:resume_path
             outcome TEXT,                  -- filled | skipped | needs_input
             options TEXT,                  -- JSON array of exact offered labels
-            cache_key TEXT
+            cache_key TEXT,
+            context TEXT
         );
         CREATE INDEX IF NOT EXISTS application_answers_job ON application_answers (job_id);
     """)
     columns = {r[1] for r in conn.execute("PRAGMA table_info(application_answers)")}
-    for name in ("options", "cache_key"):
+    for name in ("options", "cache_key", "context"):
         if name not in columns:
             conn.execute(f"ALTER TABLE application_answers ADD COLUMN {name} TEXT")
     conn.commit()
@@ -122,14 +123,22 @@ def log_attempt(conn, job_id, action, result, mode=None, ats=None, url=None, rea
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (job_id, action, mode, ats, url, result, reason, screenshot, _now()))
     for f in fields:
         options = f.get("options") or []
-        cache_key = f.get("cache_key", bank_mod.question_key(f["question"], options))
-        conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, required, answer, source, outcome, options, cache_key)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        context = f.get("context")
+        cache_key = f.get("cache_key", bank_mod.question_key(f["question"], options, context))
+        answer_row = conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, required, answer, source, outcome, options, cache_key, context)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (cur.lastrowid, job_id, f["question"], f["type"], int(bool(f["required"])),
                       None if f.get("answer") is None else str(f["answer"]), f.get("source"), f["outcome"],
-                      json.dumps(options, ensure_ascii=False), cache_key))
+                      json.dumps(options, ensure_ascii=False), cache_key,
+                      json.dumps(context, sort_keys=True) if context else None))
+        f["attempt_id"] = cur.lastrowid
+        f["ref"] = _question_ref(cur.lastrowid, cache_key or str(answer_row.lastrowid))
     conn.commit()
     return cur.lastrowid
+
+
+def _question_ref(attempt_id: int, cache_key: str) -> str:
+    return f"{attempt_id}:{hashlib.sha256(cache_key.encode()).hexdigest()[:16]}"
 
 
 def submitted_today(conn) -> int:
@@ -147,10 +156,13 @@ def last_attempt(conn, job_id, action=None):
         return None
     out = dict(row)
     out["answers"] = [dict(r) for r in conn.execute(
-        "SELECT question, field_type, required, answer, source, outcome, options, cache_key FROM application_answers WHERE attempt_id = ? ORDER BY id",
+        "SELECT id, question, field_type, required, answer, source, outcome, options, cache_key, context FROM application_answers WHERE attempt_id = ? ORDER BY id",
         (row["id"],))]
     for answer in out["answers"]:
         answer["options"] = json.loads(answer["options"]) if answer["options"] is not None else None
+        answer["context"] = json.loads(answer["context"]) if answer["context"] is not None else None
+        answer["attempt_id"] = row["id"]
+        answer["ref"] = _question_ref(row["id"], answer["cache_key"] or str(answer["id"]))
     return out
 
 
@@ -362,6 +374,16 @@ EXTRACT_JS = r"""
   const req = (el, label) => !!(el.required || el.getAttribute('aria-required') === 'true' || /[*✱]/.test(label)
       || (box(el) && /\brequired\b/.test(box(el).className || '')));
   let n = window.__jbn || 0; const id = el => { if (!el.dataset.jb) el.dataset.jb = 'f' + (n++); return el.dataset.jb; };
+  const identity = el => {
+    if (el.id) return 'id:' + el.id;
+    if (el.name && root.querySelectorAll('[name="' + CSS.escape(el.name) + '"]').length === 1) return 'name:' + el.name;
+    const parts = [];
+    for (let c = el; c && c !== root; c = c.parentElement) {
+      const siblings = [...(c.parentElement?.children || [])].filter(s => s.tagName === c.tagName);
+      parts.unshift(c.tagName + ':' + (siblings.indexOf(c) + 1));
+    }
+    return parts.join('/');
+  };
   const fields = [], groups = {};
   for (const el of root.querySelectorAll('input, select, textarea')) {
     const type = (el.getAttribute('type') || el.tagName).toLowerCase();
@@ -373,7 +395,8 @@ EXTRACT_JS = r"""
       const key = (el.name || '') + '|' + (c ? (c.dataset.jbg || (c.dataset.jbg = 'g' + (n++))) : el.id);
       const optLabel = (el.id && text(document.querySelector('label[for="' + CSS.escape(el.id) + '"]')))
           || text(el.closest('label')) || el.value;
-      if (!groups[key]) { groups[key] = {type, label: titleIn(c), required: false, options: [], name: el.name};
+      if (!groups[key]) { groups[key] = {type, label: titleIn(c), required: false, options: [], name: el.name,
+          field_id: (el.name || '') + '|' + identity(c || el)};
         fields.push(groups[key]); }
       const g = groups[key];
       g.options.push({label: optLabel, id: id(el), value: el.value});
@@ -386,7 +409,7 @@ EXTRACT_JS = r"""
     if (type !== 'file' && (el.getAttribute('aria-hidden') === 'true' || (el.tabIndex === -1 && !el.id && !el.name))) continue;
     const role = el.getAttribute('role');
     const f = {type: role === 'combobox' ? 'combobox' : (el.tagName === 'SELECT' ? 'select' : type),
-               label: labelOf(el), id: id(el), name: el.name || el.id || '', required: false};
+               label: labelOf(el), id: id(el), name: el.name || el.id || '', field_id: identity(el), required: false};
     f.required = req(el, f.label);
     const phoneBlock = el.closest('.phone-input');
     const countryControls = phoneBlock ? [...phoneBlock.querySelectorAll('.phone-input__country input[role="combobox"]')].filter(shown) : [];
@@ -401,7 +424,7 @@ EXTRACT_JS = r"""
     } else if (iti && shown(button)) {
       f.type = 'iti_phone'; f.widget = id(iti);
       fields.push({type: 'iti_country', label: f.label + ' country', required: f.required,
-        id: id(button), widget: f.widget,
+        id: id(button), field_id: identity(button), widget: f.widget,
         options: [...iti.querySelectorAll('li[data-country-code][data-dial-code]')].map(o => ({
           id: id(o), label: text(o.querySelector('.iti__country-name')), iso: o.dataset.countryCode,
           dial_code: o.dataset.dialCode}))});
@@ -417,7 +440,7 @@ EXTRACT_JS = r"""
     const btns = [...c.querySelectorAll('button')].filter(b => shown(b) && text(b));
     if (btns.length < 2) continue;
     const label = titleIn(c);
-    fields.push({type: 'buttons', label, required: /[*✱]/.test(label) || /required/.test(c.className || ''),
+    fields.push({type: 'buttons', label, field_id: identity(c), required: /[*✱]/.test(label) || /required/.test(c.className || ''),
                  options: btns.map(b => ({label: text(b), id: id(b)}))});
   }
   window.__jbn = n;
@@ -425,6 +448,7 @@ EXTRACT_JS = r"""
     if (g.type === 'checkbox' && g.options.length === 1) { g.type = 'checkbox_single';
       if (!g.label) g.label = g.options[0].label; }
   }
+  for (const f of fields) f.form_id = root.id || root.tagName;
   return fields;
 }
 """
@@ -518,7 +542,8 @@ def _fill_combobox(page, selector: str, answer, synonyms=None, field=None):
         return [t.strip() for t in visible.all_inner_texts()]
     options = texts()
     unfiltered = list(options)
-    if field and field.get("_answer_cache_key") and field["_answer_cache_key"] != bank_mod.question_key(field["label"], options):
+    if field and field.get("_answer_cache_key") and field["_answer_cache_key"] != bank_mod.question_key(
+            field.get("label") or field.get("name") or "(unlabelled)", options, field.get("_cache_context")):
         field["offered_options"] = options
         page.keyboard.press("Escape")
         raise ValueError("offered options differ from the exact cached question")
@@ -779,6 +804,34 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _field_context(page, f: dict):
+    url = urllib.parse.urlparse(str(getattr(page, "url", "")))
+    identity = f.get("field_id") or f.get("name")
+    if not url.netloc or not identity:
+        return None
+    form_query = [(k, v) for k, v in urllib.parse.parse_qsl(url.query)
+                  if k in ("gh_jid", "job_id", "jobId", "form_id")]
+    return {"host": url.netloc.lower(), "form": url.path + ("?" + urllib.parse.urlencode(form_query) if form_query else ""),
+            "form_id": f.get("form_id", ""), "field": identity}
+
+
+def _prepare_questions(page, fields):
+    groups = {}
+    for f in fields:
+        try:
+            f["_question_options"] = _field_options(page, f)
+        except Exception as error:  # noqa: BLE001
+            f["_options_error"] = str(error).splitlines()[0][:80]
+            continue
+        question = f.get("label") or f.get("name") or "(unlabelled)"
+        groups.setdefault(bank_mod.question_key(question, f["_question_options"]), []).append(f)
+    for group in groups.values():
+        if len(group) > 1:
+            for f in group:
+                f["_ambiguous_question"] = True
+    return fields
+
+
 def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     """Answer every field on the open form, then read every field back.
 
@@ -789,7 +842,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     """
     log, seen, country_choices = [], set(), {}
     for _ in range(3):  # filling can reveal more questions (conditional fields): answer those too
-        new = [f for f in page.evaluate(EXTRACT_JS) if _fid(f) not in seen]
+        new = [f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS)) if _fid(f) not in seen]
         for f in new:
             seen.add(_fid(f))
             if f.get("country_control") in country_choices:
@@ -803,7 +856,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         # let change/blur handlers run before looking again
         page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
         page.wait_for_timeout(300)
-    current = {_fid(f): f for f in page.evaluate(EXTRACT_JS)}
+    current = {_fid(f): f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS))}
     if any(fid not in seen for fid in current):
         log.append({"question": "(form)", "type": "form", "required": True, "answer": None,
                     "source": "the form keeps adding questions", "outcome": "needs_input"})
@@ -817,6 +870,14 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         fresh = current.get(_fid(f), f if f["type"] == "file" else None)
         changed = fresh is None or any(f.get(k) != fresh.get(k) for k in
                                       ("type", "label", "required", "options", "option_items"))
+        if fresh and fresh.get("_ambiguous_question") and not e.get("context"):
+            e["context"] = _field_context(page, fresh)
+            e["outcome"] = "needs_input"
+            e["source"] += "; repeated global question is ambiguous; resolve each field separately"
+            try:
+                _clear_field(page, fresh)
+            except Exception:  # noqa: BLE001
+                pass
         if fresh is not None and "_phone_country" in f:
             for key in ("_phone_country", "_phone_country_label", "_phone_country_name", "_phone_country_choice"):
                 if key in f:
@@ -837,7 +898,9 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
             try:
                 e["options"] = _field_options(page, fresh)
                 e["question"] = fresh.get("label") or e["question"]
-                e["cache_key"] = bank_mod.question_key(e["question"], e["options"])
+                scoped = bank_mod.needs_question_context(e["question"]) or fresh.get("_ambiguous_question")
+                e["context"] = _field_context(page, fresh) if scoped else None
+                e["cache_key"] = bank_mod.question_key(e["question"], e["options"], e["context"]) if not scoped or e["context"] else None
             except Exception as error:  # noqa: BLE001
                 e["cache_key"] = None
                 e["source"] += f"; could not read offered options: {str(error).splitlines()[0][:80]}"
@@ -867,12 +930,18 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         question = f"{f.get('name') or 'file'} (file upload)"
     entry = {"question": question, "type": f["type"], "required": bool(f.get("required")), "answer": None, "source": None}
     try:
-        labels = _field_options(page, f)
+        if "_options_error" in f:
+            raise ValueError(f["_options_error"])
+        labels = f["_question_options"] if "_question_options" in f else _field_options(page, f)
     except Exception as error:  # noqa: BLE001
         entry.update(outcome="needs_input", options=[], cache_key=None,
                      source=f"could not read offered options: {str(error).splitlines()[0][:80]}")
         return entry
-    entry.update(options=labels, cache_key=bank_mod.question_key(question, labels))
+    scoped = bank_mod.needs_question_context(question) or f.get("_ambiguous_question")
+    context = _field_context(page, f) if scoped else None
+    entry.update(options=labels, context=context,
+                 cache_key=bank_mod.question_key(question, labels, context) if not scoped or context else None)
+    f["_cache_context"] = context
     if f["type"] == "password":
         entry.update(outcome="needs_input", source="login wall")
         return entry
@@ -901,7 +970,8 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         else:
             answer, source = None, "file upload not in the bank"
     else:
-        answer, source = bank_mod.resolve(question, bank, f["type"], cover_note, labels or None)
+        answer, source = bank_mod.resolve(question, bank, f["type"], cover_note, labels or None,
+                                          context=context, ambiguous=bool(f.get("_ambiguous_question")))
     entry["source"] = source
     if source == "bank:question":
         f["_answer_cache_key"] = entry["cache_key"]
@@ -1208,13 +1278,29 @@ def pending_questions(conn, job_id: int = None) -> list:
     return [dict(a, number=n, job_id=job_id) for n, a in enumerate(pending, 1)]
 
 
-def resolve_pending_answer(conn, job_id: int, question_number: int, answer: str, bank_path: str = None) -> dict:
+def resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None) -> dict:
+    # Keep the displayed attempt current until the chosen label is saved.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        return _resolve_pending_answer(conn, job_id, question_ref, answer, bank_path)
+    finally:
+        conn.rollback()
+
+
+def _resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None) -> dict:
+    last = last_attempt(conn, job_id)
+    attempt = str(question_ref).partition(":")[0]
+    if not last or not attempt.isdigit() or int(attempt) != last["id"]:
+        raise ValueError("Stale or invalid question reference; run answers pending again")
     pending = pending_questions(conn, job_id)
-    if question_number < 1 or question_number > len(pending):
-        raise ValueError("No pending question with that number; list answers pending again")
-    question = pending[question_number - 1]
+    matches = [q for q in pending if q["ref"] == question_ref]
+    if len(matches) != 1:
+        raise ValueError("Stale or ambiguous question reference; run answers pending again")
+    question = matches[0]
     options, cache_key = question["options"], question["cache_key"]
-    if options is None or not cache_key or cache_key != bank_mod.question_key(question["question"], options):
+    context = question.get("context")
+    if options is None or not cache_key or cache_key != bank_mod.question_key(question["question"], options, context) or (
+            bank_mod.needs_question_context(question["question"]) and not context):
         raise ValueError("Refill this job to record its current options and cache key first")
     if question["field_type"] in ("password", "file", "form", "iti_phone", "iti_country", "phone_country_combo"):
         raise ValueError("This field needs its configured bank entry or manual form action")
@@ -1236,4 +1322,5 @@ def resolve_pending_answer(conn, job_id: int, question_number: int, answer: str,
     bank = bank_mod.load_bank(bank_path)
     bank["questions"][cache_key] = value
     bank_mod.save_bank(bank, bank_path)
-    return {"job_id": job_id, "number": question_number, "question": question["question"], "answer": value, "cache_key": cache_key}
+    return {"job_id": job_id, "number": question["number"], "attempt_id": last["id"], "ref": question_ref,
+            "question": question["question"], "answer": value, "cache_key": cache_key}

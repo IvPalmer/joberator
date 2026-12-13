@@ -158,10 +158,11 @@ def test_cache_preserves_comparisons_and_option_meaning():
                         ("3-5 years", "3/5 years"), ("at least 5", "less than 5"),
                         ("more than 5", "no more than 5")):
         b = {"answers": {}, "questions": {}}
-        A.set_answer(b, "Yes", question=left)
-        assert A.resolve(right, b)[0] is None, (left, right)
-        A.set_answer(b, left, question="Choose a threshold", options=[left, "Other"])
-        assert A.resolve("Choose a threshold", b, options=[right, "Other"])[0] is None
+        A.set_answer(b, "Yes", question="Would you accept a threshold of " + left)
+        assert A.resolve("Would you accept a threshold of " + left, b)[0] == "Yes"
+        assert A.resolve("Would you accept a threshold of " + right, b)[0] is None, (left, right)
+        A.set_answer(b, left, question="Which threshold applies to this experience requirement?", options=[left, "Other"])
+        assert A.resolve("Which threshold applies to this experience requirement?", b, options=[right, "Other"])[0] is None
     # Delimiters in labels cannot impersonate another option set.
     assert A.question_key("Q", ["a | b", "c"]) != A.question_key("Q", ["a", "b | c"])
     # Old punctuation-losing cache entries cannot authorize a new answer.
@@ -590,6 +591,121 @@ class HumanAnswerPage(ReactPhonePage):
         self.presses.append(key)
 
 
+def test_pending_references_reject_refill_option_reordering():
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    question = "Are you currently located in the UK?"
+
+    def record(options):
+        AA.log_attempt(conn, job, "fill", "needs_input", fields=[{"question": question, "type": "combobox",
+            "required": True, "outcome": "needs_input", "options": options, "cache_key": A.question_key(question, options)}])
+        return AA.pending_questions(conn, job)[0]
+
+    shown = record(["Yes", "No"])
+    assert shown["attempt_id"] and shown["ref"].startswith(str(shown["attempt_id"]) + ":"), shown
+    current = record(["No", "Yes"])
+    assert shown["ref"] != current["ref"] and shown["ref"].split(":")[1] == current["ref"].split(":")[1]
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    try:
+        AA.resolve_pending_answer(conn, job, shown["ref"], "2", bank_path=path)
+    except ValueError as error:
+        assert "stale" in str(error).lower(), str(error)
+    else:
+        raise AssertionError("a stale reference must not select the new option 2")
+    assert not os.path.exists(path)
+    AA.resolve_pending_answer(conn, job, current["ref"], "2", bank_path=path)
+    assert A.load_bank(path)["questions"][current["cache_key"]] == "Yes"  # label, not index
+
+
+class ContextAnswerPage:
+    def __init__(self, question="Please specify", form="one", reverse=False):
+        self.url = f"https://boards.greenhouse.io/fakeco/jobs/{form}"
+        self.fields = [{"type": "text", "id": key, "field_id": "id:" + key, "name": key,
+                        "label": question, "required": True} for key in ("uk_details", "visa_details")]
+        if reverse:
+            self.fields.reverse()
+        self.values = {f["id"]: "" for f in self.fields}
+
+    def evaluate(self, script):
+        if script == AA.EXTRACT_JS:
+            return json.loads(json.dumps(self.fields))
+
+    def fill(self, selector, value):
+        self.values[selector.split('"')[1]] = value
+
+    def input_value(self, selector):
+        return self.values[selector.split('"')[1]]
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def test_generic_answers_are_scoped_to_the_form_and_field():
+    b = bank()
+    global_key = A.question_key("Please specify")
+    b["questions"][global_key] = "An unrelated global answer"
+    page = ContextAnswerPage()
+    fields = AA.fill_page(page, b, "", "")
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+    assert len({f["cache_key"] for f in fields}) == 2 and all(f["cache_key"] != global_key and f["context"] for f in fields), fields
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=fields)
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    ref = AA.pending_questions(conn, job)[0]["ref"]
+    AA.resolve_pending_answer(conn, job, ref, "Details for UK only", bank_path=path)
+    scoped = A.load_bank(path)
+    refilled = AA.fill_page(ContextAnswerPage(reverse=True), scoped, "", "")
+    assert refilled[0]["outcome"] == "needs_input" and refilled[1]["outcome"] == "filled", refilled
+    assert refilled[1]["answer"] == "Details for UK only", refilled
+    elsewhere = AA.fill_page(ContextAnswerPage(form="two"), scoped, "", "")
+    assert all(f["outcome"] == "needs_input" for f in elsewhere), elsewhere
+
+
+def test_repeated_global_questions_are_ambiguous_even_when_not_generic():
+    question = "Describe your relevant professional experience?"
+    b = bank()
+    A.set_answer(b, "A globally cached answer", question=question)
+    fields = AA.fill_page(ContextAnswerPage(question), b, "", "")
+    assert all(f["outcome"] == "needs_input" for f in fields), fields
+    assert len({f["cache_key"] for f in fields}) == 2 and all(f["context"] for f in fields), fields
+
+
+def test_generic_combobox_uses_its_scoped_answer():
+    page = HumanAnswerPage("Please specify")
+    page.url = "https://boards.greenhouse.io/fakeco/jobs/scoped"
+    page.fields[0]["field_id"] = "id:details"
+    fields = AA.fill_page(page, bank(), "", "")
+    assert fields[0]["context"] and fields[0]["cache_key"], fields
+    b = bank()
+    b["questions"][fields[0]["cache_key"]] = "No"
+    refilled = AA.fill_page(page, b, "", "")
+    assert refilled[0]["outcome"] == "filled" and refilled[0]["answer"] == "No", refilled
+
+
+def test_late_duplicate_invalidates_the_earlier_global_answer():
+    question = "Describe your relevant professional experience?"
+
+    class ConditionalPage(ContextAnswerPage):
+        revealed = False
+
+        def evaluate(self, script):
+            if script == AA.EXTRACT_JS:
+                return json.loads(json.dumps(self.fields if self.revealed else self.fields[:1]))
+
+        def fill(self, selector, value):
+            super().fill(selector, value)
+            if value:
+                self.revealed = True
+
+    page = ConditionalPage(question)
+    b = bank()
+    A.set_answer(b, "A globally cached answer", question=question)
+    fields = AA.fill_page(page, b, "", "")
+    assert len(fields) == 2 and all(f["outcome"] == "needs_input" for f in fields), fields
+    assert not any(page.values.values()), page.values
+
+
 def test_pending_answer_cli_closes_the_react_select_loop():
     import subprocess
     page = HumanAnswerPage()
@@ -607,9 +723,10 @@ def test_pending_answer_cli_closes_the_react_select_loop():
     for suffix in (["pending", str(job)], ["pending"]):
         result = subprocess.run(cli + suffix, text=True, capture_output=True)
         assert result.returncode == 0 and "combobox" in result.stdout and "1. Yes" in result.stdout and "2. No" in result.stdout, result
+        assert f"Attempt #{row['attempt_id']}" in result.stdout and row["ref"] in result.stdout, result.stdout
     invalid = subprocess.run(cli + ["resolve", str(job), "1", "3"], text=True, capture_output=True)
     assert invalid.returncode != 0
-    result = subprocess.run(cli + ["resolve", str(job), "1", "2"], text=True, capture_output=True)
+    result = subprocess.run(cli + ["resolve", str(job), row["ref"], "2"], text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     saved = A.load_bank()
     assert saved["questions"][row["cache_key"]] == "No", saved
@@ -635,14 +752,14 @@ def test_pending_answers_support_free_text_and_legacy_schema():
     AA.log_attempt(conn, 42, "fill", "needs_input", fields=[{"question": question, "type": "text", "required": True,
                     "outcome": "needs_input", "options": [], "cache_key": key}])
     path = os.path.join(tempfile.mkdtemp(), "answers.json")
-    AA.resolve_pending_answer(conn, 42, 1, "Example Compiler", bank_path=path)
+    AA.resolve_pending_answer(conn, 42, AA.pending_questions(conn, 42)[0]["ref"], "Example Compiler", bank_path=path)
     assert A.resolve(question.rstrip("*"), A.load_bank(path)) == ("Example Compiler", "bank:question")
     attempt = AA.log_attempt(conn, 43, "fill", "needs_input")
     conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, outcome) VALUES (?, 43, 'Legacy question', 'combobox', 'needs_input')", (attempt,))
     conn.commit()
     before = A.load_bank(path)
     try:
-        AA.resolve_pending_answer(conn, 43, 1, "No", bank_path=path)
+        AA.resolve_pending_answer(conn, 43, AA.pending_questions(conn, 43)[0]["ref"], "No", bank_path=path)
     except ValueError as error:
         assert "Refill" in str(error)
     else:
@@ -816,13 +933,26 @@ def browser_tests(settings, base):
         return conn.execute("SELECT status FROM jobs WHERE id = ?", (j,)).fetchone()[0]
 
     conn = new_db()
+    j = job(conn, "gh-context-answers")
+    context_bank = bank()
+    context_bank["questions"][A.question_key("Please specify *")] = "Unrelated global details"
+    r = AA.fill_job(conn, j, "review", settings, context_bank)
+    assert r["status"] == "needs_input", r
+    pending = AA.pending_questions(conn, j)
+    assert len(pending) == 2 and len({q["cache_key"] for q in pending}) == 2, pending
+    context_path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    AA.resolve_pending_answer(conn, j, pending[0]["ref"], "UK details only", bank_path=context_path)
+    r = AA.fill_job(conn, j, "review", settings, A.load_bank(context_path))
+    assert r["fields"][0]["outcome"] == "filled" and r["fields"][1]["outcome"] == "needs_input", r
+
+    conn = new_db()
     j = job(conn, "gh-human-answers")
     r = AA.fill_job(conn, j, "review", settings, bank())
     assert r["status"] == "needs_input", r
     pending = AA.pending_questions(conn, j)
     assert len(pending) == 1 and pending[0]["options"] == ["Yes", "No"] and pending[0]["cache_key"], pending
     answer_path = os.path.join(tempfile.mkdtemp(), "answers.json")
-    AA.resolve_pending_answer(conn, j, 1, "2", bank_path=answer_path)
+    AA.resolve_pending_answer(conn, j, pending[0]["ref"], "2", bank_path=answer_path)
     r = AA.fill_job(conn, j, "review", settings, A.load_bank(answer_path))
     assert r["status"] == "ready_to_submit" and r["fields"][0]["source"] == "bank:question" and r["fields"][0]["answer"] == "No", r
 

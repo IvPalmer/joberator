@@ -105,14 +105,14 @@ python scripts/apply.py submit 12           # after you checked the screenshot
 python scripts/apply.py run --mode auto --limit 5
 python scripts/apply.py answers set notice_period "2 weeks"
 python scripts/apply.py answers pending 12  # numbered questions and exact offered options
-python scripts/apply.py answers resolve 12 1 2  # question 1, option 2; then fill again
+python scripts/apply.py answers resolve 12 57:abc123... 2  # copy the full reference from pending; option 2
 ```
 
 Settings live under `"auto_apply"` in `~/.joberator/config.json`: `resume_path`, `min_score`, `daily_cap`, `headless` (default true; `--headed` shows the browser), `browser_executable` (optional Chromium path). The browser keeps its profile in `~/.joberator/browser/`. The MCP server offers the same as `apply_queue`, `apply_fill`, `apply_submit` and `apply_set_answer`.
 
 Option labels must equal the banked value (case and whitespace ignored). To explicitly approve an alternative for a particular key, add, for example, `"option_synonyms": {"contractor_ok": {"Yes": ["Sim"]}}` to your answer bank. Nested answers use their full source key, such as `years_by_technology.python`. Qualified labels and numeric ranges require explicit approval too. For a human choice on one form, use `answers set --question "<question>" --options "<label 1>|<label 2>" "<chosen label>"`; that answer applies only to that question and option set. Old punctuation-losing cache entries are ignored and need to be answered again.
 
-For questions logged as `needs_input`, prefer `answers pending [job_id]` and `answers resolve <job_id> <question number> <option number or free text>`. These use the recorded question and option-set key directly. Refill to verify the saved answer. MCP callers can pass `job_id` and `question_number` to `apply_set_answer`; `apply_fill` reports those numbers and choices.
+For questions logged as `needs_input`, use `answers pending [job_id]` and `answers resolve <job_id> <ref> <option number or free text>`. Copy the complete attempt-qualified reference: a refill makes old references stale, even when only option order changed. The chosen label is saved under the recorded key. Generic prompts and repeated questions require a separate answer for each form and field; old global answers to generic prompts are ignored. Refill to verify. MCP callers pass `job_id` and `question_ref` to `apply_set_answer`; `apply_fill` reports the references and choices.
 
 ### Scheduled Searches
 - Set up automated searches from the Settings tab (6h, 12h, daily, 2d, weekly)

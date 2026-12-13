@@ -124,22 +124,32 @@ def save_bank(bank: dict, path: str = None):
         pass
 
 
-def question_key(question: str, options=None) -> str:
+def needs_question_context(question: str) -> bool:
+    q = fold(re.sub(r"\s*[*✱]+\s*$", "", question or ""))
+    return bool(re.match(r"^(please (specify|explain|elaborate)|if (yes|no)[ ,]*(please )?(specify|explain)|other\b|explain\b)", q)
+                or (len(q.split()) < 4 and classify(question)[0] is None))
+
+
+def question_key(question: str, options=None, context=None) -> str:
     """Keep punctuation and comparisons; v2 invalidates old, potentially ambiguous keys."""
     def normalise(text):
         return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
 
     q = normalise(re.sub(r"\s*[*✱]+\s*$", "", question or ""))
-    return "v2:" + json.dumps([q, sorted(normalise(o) for o in options) if options else None],
-                              ensure_ascii=False)
+    parts = [q, sorted(normalise(o) for o in options) if options else None]
+    if context is not None:
+        return "scoped:" + json.dumps(parts + [context], ensure_ascii=False, sort_keys=True)
+    return "v2:" + json.dumps(parts, ensure_ascii=False)
 
 
-def set_answer(bank: dict, value, key: str = None, question: str = None, options=None) -> dict:
+def set_answer(bank: dict, value, key: str = None, question: str = None, options=None, context=None) -> dict:
     """Store a canonical answer (key) or the answer to one exact question (and option set)."""
     if key:
         bank["answers"][key] = value
     elif question:
-        bank["questions"][question_key(question, options)] = value
+        if needs_question_context(question) and not context:
+            raise ValueError("Generic questions need a form/field context; use answers pending and resolve its reference")
+        bank["questions"][question_key(question, options, context)] = value
     else:
         raise ValueError("pass a key or a question")
     return bank
@@ -234,16 +244,22 @@ def _yes_no(value) -> str:
     return str(value)
 
 
-def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str = "", options=None):
+def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str = "", options=None,
+            context=None, ambiguous: bool = False):
     """The answer to a form question: (answer, source) or (None, reason).
 
     source names where it came from ("bank:<key>", "bank:question", "prep:cover_note",
     "default:decline"). answer for a decline is the marker DECLINE_MARK, picked among the options later.
     """
     cache = bank.get("questions", {})
-    k = question_key(question, options)
+    scoped = needs_question_context(question) or ambiguous
+    if scoped and not context:
+        return None, "ambiguous question needs its form and field context"
+    k = question_key(question, options, context if scoped else None)
     if cache.get(k) not in (None, ""):  # the human's own answer to this exact question comes first
         return cache[k], "bank:question"
+    if scoped:
+        return None, "ask the human for this form and field (ambiguous question)"
     key, detail = classify(question)
     answers = bank.get("answers", {})
     if key is None:

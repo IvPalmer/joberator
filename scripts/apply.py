@@ -8,7 +8,7 @@
     python scripts/apply.py status 12                  # last attempt: answers, sources, screenshot
     python scripts/apply.py answers list
     python scripts/apply.py answers pending 12
-    python scripts/apply.py answers resolve 12 1 2   # question 1, offered option 2
+    python scripts/apply.py answers resolve 12 57:abc123... 2   # displayed attempt:question-ref, option 2
     python scripts/apply.py answers set notice_period "2 weeks"
     python scripts/apply.py answers set --question "How did you hear about us?" "LinkedIn"
 
@@ -59,7 +59,7 @@ def main(argv=None):
     pending.add_argument("job_id", type=int, nargs="?")
     resolve = asub.add_parser("resolve")
     resolve.add_argument("job_id", type=int)
-    resolve.add_argument("question_number", type=int)
+    resolve.add_argument("question_ref", help="attempt-qualified reference printed by answers pending")
     resolve.add_argument("answer", nargs="+")
     s = asub.add_parser("set")
     s.add_argument("--question", help="store the answer for this exact question")
@@ -74,7 +74,7 @@ def main(argv=None):
                 if args.acmd == "pending":
                     questions = auto_apply.pending_questions(conn, args.job_id)
                     for question in questions:
-                        print(f"Job #{question['job_id']} Question {question['number']}: {question['question']} ({question['field_type']})")
+                        print(f"Job #{question['job_id']} Attempt #{question['attempt_id']} Question {question['number']} ref {question['ref']}: {question['question']} ({question['field_type']})")
                         for n, label in enumerate(question["options"] or [], 1):
                             print(f"  {n}. {label}")
                         if not question["cache_key"]:
@@ -84,8 +84,8 @@ def main(argv=None):
                     if not questions:
                         print("No pending questions")
                 else:
-                    result = auto_apply.resolve_pending_answer(conn, args.job_id, args.question_number, " ".join(args.answer))
-                    print(f"Saved question {result['number']} for #{args.job_id}: {result['answer']}; refill to verify")
+                    result = auto_apply.resolve_pending_answer(conn, args.job_id, args.question_ref, " ".join(args.answer))
+                    print(f"Saved {result['ref']} for #{args.job_id}: {result['answer']}; refill to verify")
             except ValueError as error:
                 print(str(error), file=sys.stderr)
                 return 2
@@ -97,8 +97,12 @@ def main(argv=None):
             print(json.dumps(bank, indent=2, ensure_ascii=False))
             return 0
         if args.question:
-            bank_mod.set_answer(bank, " ".join(args.key_or_value), question=args.question,
-                                options=args.options.split("|") if args.options else None)
+            try:
+                bank_mod.set_answer(bank, " ".join(args.key_or_value), question=args.question,
+                                    options=args.options.split("|") if args.options else None)
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
         else:
             if len(args.key_or_value) < 2:
                 raise SystemExit("answers set <key> <value>  or  answers set --question <q> <value>")

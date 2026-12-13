@@ -145,8 +145,16 @@ def test_apply_set_answer_resolves_recorded_pending_question():
     conn.close()
     report = server._apply_report({"job_id": job_id, "status": "needs_input", "fields": fields})
     assert "Question 1" in report and "1. Yes" in report and "2. No" in report, report
-    assert "Saved" in server.apply_set_answer("2", job_id=job_id, question_number=1)
+    assert fields[0]["ref"] in report and f"Attempt #{fields[0]['attempt_id']}" in report, report
+    assert "Saved" in server.apply_set_answer("2", job_id=job_id, question_ref=fields[0]["ref"])
     assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"]) == ("No", "bank:question")
+    old_ref = fields[0]["ref"]
+    conn = auto_apply.connect(server.DB_PATH)
+    fields[0]["options"] = ["No", "Yes"]
+    auto_apply.log_attempt(conn, job_id, "fill", "needs_input", fields=fields)
+    conn.close()
+    assert "stale" in server.apply_set_answer("2", job_id=job_id, question_ref=old_ref).lower()
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"])[0] == "No"
 
 
 if __name__ == "__main__":
