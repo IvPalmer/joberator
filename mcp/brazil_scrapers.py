@@ -109,7 +109,7 @@ def search_gupy(query, results_wanted=15, is_remote=False, location="", job_type
                 "salary": salary,
                 "site": "gupy",
                 "date_posted": _parse_date(item.get("publishedDate", "")),
-                "description": desc_text[:3000],
+                "description": desc_text,  # whole text: scoring reads the requirements at the end
                 "is_remote": workplace == "remote",
                 "workplace_type": workplace,
                 "job_type": kind,
@@ -188,7 +188,7 @@ def search_vagas(query, results_wanted=15, is_remote=False):
                 "salary": "",
                 "site": "vagas",
                 "date_posted": _parse_br_date(date_text),
-                "description": description[:3000],
+                "description": description,
                 "is_remote": is_remote,
             }
 
@@ -232,7 +232,7 @@ def _enrich_vagas_detail(job):
         try:
             ld = json.loads(ld_script.string)
             if ld.get("description"):
-                job["description"] = _html_to_text(ld["description"])[:3000]
+                job["description"] = _html_to_text(ld["description"])
             loc = ld.get("jobLocation", {})
             if isinstance(loc, dict):
                 addr = loc.get("address", {})
@@ -308,7 +308,7 @@ def _html_to_text(html_str):
         return ""
     text = re.sub(r'<br\s*/?>', '\n', html_str)
     text = re.sub(r'<li[^>]*>', '\n- ', text)
-    text = re.sub(r'<p[^>]*>', '\n', text)
+    text = re.sub(r'<p[^>]*>|</?h\d[^>]*>', '\n', text)  # headings on their own line mark sections
     text = re.sub(r'<[^>]+>', '', text)
     text = html_mod.unescape(text)
     return re.sub(r'\n{3,}', '\n\n', text).strip()

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Apply</title></head>
+<body>
+<form id="application_form" action="greenhouse/confirmation/" method="get">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" type="text" required></div>
+  <!-- normalises the last name: "Exa-mple" becomes "Exa_mple" -->
+  <div class="field"><label for="last_name">Last Name *</label>
+    <input id="last_name" type="text" required oninput="this.value = this.value.replace('-', '_')"></div>
+  <!-- a change handler that overwrites an earlier field and reveals a prefilled question -->
+  <div class="field"><label for="email">Email *</label>
+    <input id="email" type="text" required onchange="document.getElementById('first_name').value = 'Someone Else';
+      document.getElementById('extra').style.display = 'block'"></div>
+  <div class="field" id="extra" style="display:none"><label for="code">Referral code</label>
+    <input id="code" type="text" value="FRIEND-42"></div>
+  <input type="submit" value="Submit Application">
+</form>
+</body></html>

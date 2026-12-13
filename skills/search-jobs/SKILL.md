@@ -9,7 +9,7 @@ Search for jobs matching the user's criteria using the `joberator-jobs` MCP serv
 
 ## How to use
 
-The user will ask to search for jobs. Use the `search_jobs` MCP tool to find matching positions.
+The user will ask to search for jobs. Use the `match_jobs` MCP tool: it searches, scores every result against the synced profile, marks who can apply and lists failing boards. Use the unscored `search_jobs` only when no profile is synced yet (`match_jobs` then says so) or the user asks for a raw search.
 
 ### Examples
 
@@ -21,10 +21,11 @@ The user will ask to search for jobs. Use the `search_jobs` MCP tool to find mat
 ### Process
 
 1. Parse the user's request to extract: search terms, location, salary, remote preference, job type
-2. Call the `search_jobs` tool with appropriate parameters
-3. Present results in a clean, scannable format
-4. Highlight the best matches and why they fit
-5. Ask if the user wants to refine the search or see more details on specific jobs
+2. Call `match_jobs`, passing only what the user asked for: left out, remote, boards and country come from the dashboard's saved search defaults (`~/.joberator/config.json`), else remote on linkedin, indeed and gupy in the profile's country
+3. Present results in a clean, scannable format, keeping each job's match %, eligibility (eligible / uncertain, with its quoted evidence) and missing required skills
+4. Highlight the best matches and why they fit. Treat "uncertain" as unconfirmed, never as eligible. Mention the excluded jobs (restricted to another country) as a separate short list, not mixed in
+5. If the output has **Board errors**, say which board failed: an empty board is not the same as no jobs
+6. Ask if the user wants to refine the search or see more details on specific jobs
 
 ### Tips
 
@@ -38,7 +39,7 @@ The user will ask to search for jobs. Use the `search_jobs` MCP tool to find mat
 
 The operator keeps a curated list of priority sources (companies, LATAM marketplaces, communities, recruiters) in `mcp/search_targets.json`. The file is gitignored because this repo is public: it holds the salary goal and contact names. If it exists, read its `goal` field and, when asked to "search everywhere" / "any positions", sweep the registry, not just the default boards. Each entry has a `search_method` that tells you HOW to pull it — `search_jobs` cannot scrape most of them:
 
-- `jobspy` — the `search_jobs` MCP tool (linkedin/indeed/gupy).
+- `jobspy` — the `match_jobs` MCP tool (linkedin/indeed/gupy).
 - `ats_public_board` / `public_board` — fetch the `url` directly (WebFetch / the ATS JSON, e.g. Greenhouse/Trakstar). Not jobspy.
 - `marketplace_profile` — login-gated talent marketplace. Profile-based matching, nothing to scrape; remind the user to keep the profile live.
 - `manual` — login-gated community channels; the user checks manually.

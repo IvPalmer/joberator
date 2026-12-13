@@ -9,7 +9,7 @@ A job-search tool: an MCP server (`mcp/job_search_server.py`, server name `jober
 
 ## Layout
 - `mcp/`: MCP server, LinkedIn auth (`linkedin_auth.py` reads the browser's `li_at` cookie), matching, Brazil scrapers. Its venv is `mcp/.venv` (uv, Python 3.10).
-- `scripts/`: dashboard, installer, auto-apply setup.
+- `scripts/`: dashboard, installer, prep and referral helpers.
 - `skills/`: the agent skills. `.agents/skills/` (Codex) and `.claude/skills/` (Claude) link to them; edit them in `skills/`.
 - Data lives outside the repo, in `~/.joberator/` (`jobs.db`, `profile.json`, `config.json`, cookies).
 - Ignored, never committed: `job-applications/` (the operator's private application records), `nordstack-analytics/` (a separate repo nested here: never commit into it from joberator, and commit there only as the operator, without AI trailers), PDFs and `resume-updates.md`.
