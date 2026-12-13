@@ -1,0 +1,365 @@
+"""Auto-apply checks: answer bank, classifier, strict option matching, queue, caps, logging, the
+outcome report, LinkedIn routing, and (when Playwright and a Chromium are available) filling local
+fixture forms that mimic Greenhouse, Lever and Ashby. Fake person, throwaway home, no network.
+
+    mcp/.venv/bin/python tests/test_apply.py
+    /usr/local/bin/python3 tests/test_apply.py   # a Python with playwright runs the browser part too
+"""
+import functools
+import glob
+import http.server
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+
+REAL_HOME = os.path.expanduser("~")  # the Playwright browser cache lives here
+os.environ["HOME"] = tempfile.mkdtemp()  # before import: the modules resolve ~/.joberator from it
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "mcp"))
+
+import answers as A  # noqa: E402
+import auto_apply as AA  # noqa: E402
+import tracking  # noqa: E402
+
+FIXTURES = os.path.join(ROOT, "tests", "fixtures", "apply")
+with open(os.path.join(ROOT, "mcp", "answers.example.json")) as f:
+    BANK = json.load(f)
+APPS = os.path.join(os.environ["HOME"], ".joberator", "applications")
+RESUME = os.path.join(os.environ["HOME"], "resume.pdf")
+with open(RESUME, "wb") as f:
+    f.write(b"%PDF-1.4 fake resume\n")
+
+PROFILE_FACTS = [{"id": "F1", "text": "Data Engineer at Example Ltda (2019 - Present)", "where": "position"},
+                 {"id": "F2", "text": "Built dbt models feeding the warehouse", "where": "position: Data Engineer"}]
+PREP_OK = """# Data Engineer at Fakeco
+## Eligibility
+Eligible.
+## Resume bullets
+- Built dbt models feeding the warehouse [F2]
+## Cover note
+I build dbt models feeding the warehouse at Example Ltda and would like to do the same at Fakeco.
+## Interview topics
+- dbt
+"""
+
+
+def bank():
+    return json.loads(json.dumps(BANK))
+
+
+def make_prep(job_id, text=PREP_OK):
+    folder = os.path.join(APPS, f"{job_id}-fakeco-data-engineer")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "facts.json"), "w") as f:
+        json.dump({"facts": PROFILE_FACTS}, f)
+    with open(os.path.join(folder, "prep.md"), "w") as f:
+        f.write(text)
+    return folder
+
+
+def new_db():
+    return AA.connect(os.path.join(tempfile.mkdtemp(), "jobs.db"))
+
+
+def add_job(conn, title="Data Engineer", url="https://boards.greenhouse.io/fakeco/jobs/1", score=80,
+            eligibility="eligible", status="interested", source="greenhouse"):
+    cur = conn.execute("INSERT INTO jobs (title, company, url, source, score, score_version, eligibility, status)"
+                       " VALUES (?, 'Fakeco', ?, ?, ?, 3, ?, ?)", (title, url, source, score, eligibility, status))
+    conn.commit()
+    return cur.lastrowid
+
+
+# --- classifier and bank ---------------------------------------------------------------------
+
+def test_classify_english_and_portuguese():
+    cases = {
+        "First Name *": "first_name", "Sobrenome": "last_name", "Nome completo": "full_name",
+        "Are you legally authorized to work in the United States?": "authorized_us",
+        "Will you now or in the future require sponsorship for employment visa status?": "sponsorship",
+        "Pretensão salarial (mensal)": "salary", "Disponibilidade para início": "notice_period",
+        "Qual seu nível de inglês?": "english_level", "Are you willing to relocate?": "relocate",
+        "Veteran Status": "veteran", "Gênero": "gender", "Você é PcD?": "disability", "Pronouns": "pronouns",
+        "How did you hear about us?": "how_did_you_hear", "Como você soube da vaga?": "how_did_you_hear",
+        "Were you referred by a current employee?": "referral", "Do you consent to a background check?": "background_check",
+        "LinkedIn Profile": "linkedin", "GitHub URL": "github", "Why do you want to join Fakeco?": "why_us",
+    }
+    for q, key in cases.items():
+        assert A.classify(q)[0] == key, (q, A.classify(q))
+    assert A.classify("How many years of experience do you have with Apache Airflow?") == ("years_tech", "apache airflow")
+    assert A.classify("Quantos anos de experiência com dbt?") == ("years_tech", "dbt")
+    assert A.classify("What is your favourite colour?") == (None, None)
+
+
+def test_resolve_uses_only_the_bank():
+    b = bank()
+    assert A.resolve("Email *", b) == ("ana.example@example.com", "bank:email")
+    # sponsorship depends on the question: US employment yes, remote contractor no
+    assert A.resolve("Will you require H-1B sponsorship to work in the U.S.?", b)[0] == "Yes"
+    assert A.resolve("Do you require visa sponsorship for this role?", b)[0] == "No"
+    assert A.resolve("Are you legally authorized to work in the United States?", b)[0] == "No"
+    assert A.resolve("How many years of experience with Python?", b) == ("6", "bank:years_by_technology.python")
+    assert A.resolve("How many years of experience with Rust?", b)[0] is None  # unknown tech: ask
+    assert A.resolve("Desired salary", b, "number") == ("90000", "bank:salary")
+    assert A.resolve("Desired salary", b)[0] == "USD 90,000 per year"
+    assert A.resolve("Gender", b) == (A.DECLINE_MARK, "default:decline")
+    # how did you hear / referral / background check / consent: the human, unless banked
+    for q in ("How did you hear about us?", "Were you referred?", "Background check consent", "I agree to the privacy policy"):
+        assert A.resolve(q, b)[0] is None and "ask the human" in A.resolve(q, b)[1], q
+    A.set_answer(b, "LinkedIn", key="how_did_you_hear")
+    assert A.resolve("How did you hear about us?", b) == ("LinkedIn", "bank:how_did_you_hear")
+    # free text only from a checked cover note
+    assert A.resolve("Why do you want to join us?", b)[0] is None
+    assert A.resolve("Cover letter", b, cover_note="note") == ("note", "prep:cover_note")
+    # an exact question the human answered once wins
+    A.set_answer(b, "Metabase", question="What is your favourite tool?")
+    assert A.resolve("What is your  favourite tool? ", b) == ("Metabase", "bank:question")
+
+
+def test_bank_roundtrip_is_private():
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    b = A.load_bank(path)
+    assert b == {"answers": {}, "questions": {}}
+    A.save_bank(A.set_answer(b, "2 weeks", key="notice_period"), path)
+    assert A.load_bank(path)["answers"]["notice_period"] == "2 weeks"
+    assert oct(os.stat(path).st_mode)[-3:] == "600"
+
+
+def test_strict_option_matching():
+    assert A.match_option("Yes", ["Yes", "No"]) == "Yes"
+    assert A.match_option("Yes", ["Yes, I am authorized", "No, I am not"]) == "Yes, I am authorized"
+    assert A.match_option("Yes", ["Sim", "Não"]) == "Sim"
+    assert A.match_option("No", ["Yes", "No", "Not sure"]) == "No"
+    assert A.match_option("6", ["0-2 years", "3-5 years", "6+ years"]) == "6+ years"
+    assert A.match_option("3", ["Menos de 2 anos", "2 a 4 anos", "5 ou mais"]) == "2 a 4 anos"
+    assert A.match_option("Brazil", ["Brazil", "Brazil (other)"]) == "Brazil"
+    # never a guess: no option, or two candidates
+    assert A.match_option("Fluent", ["Basic", "Intermediate", "Advanced"]) is None
+    assert A.match_option("Yes", ["Yes, full time", "Yes, part time", "No"]) is None
+    assert A.match_option("4", ["1-4", "4-8"]) is None
+    assert A.match_option(A.DECLINE_MARK, ["Male", "Female", "Decline To Self Identify"]) == "Decline To Self Identify"
+    assert A.match_option(A.DECLINE_MARK, ["Yes", "No", "I don't wish to answer"]) == "I don't wish to answer"
+    assert A.match_option(A.DECLINE_MARK, ["Sim", "Não", "Prefiro não informar"]) == "Prefiro não informar"
+    assert A.match_option(A.DECLINE_MARK, ["Male", "Female"]) is None
+
+
+# --- queue, routing, report ----------------------------------------------------------------------
+
+def test_queue_needs_eligible_score_and_checked_prep():
+    conn = new_db()
+    ok = add_job(conn)
+    low = add_job(conn, score=40)
+    unsure = add_job(conn, eligibility="uncertain")
+    noprep = add_job(conn)
+    badprep = add_job(conn)
+    for j in (ok, low, unsure):
+        make_prep(j)
+    make_prep(badprep, PREP_OK.replace("[F2]", "[F9]"))
+    out = AA.queue(conn, {**AA.DEFAULTS, "min_score": 60})
+    assert [j["id"] for j in out["queued"]] == [ok], out
+    reasons = {j["id"]: j["reason"] for j in out["skipped"]}
+    assert "below 60" in reasons[low] and "uncertain" in reasons[unsure]
+    assert "no prep" in reasons[noprep] and "prep check fails" in reasons[badprep], reasons
+    hist = conn.execute("SELECT from_status, to_status FROM status_history WHERE job_id = ? ORDER BY id", (ok,)).fetchall()
+    assert [tuple(h) for h in hist][-1] == ("interested", "queued")
+    assert AA.last_attempt(conn, ok)["result"] == "queued"
+
+
+def test_prep_needs_a_cover_note():
+    folder = make_prep(9001, PREP_OK.split("## Cover note")[0])
+    assert AA.prep_status(9001)["reason"] == "prep.md has no cover note", folder
+    make_prep(9002)
+    st = AA.prep_status(9002)
+    assert st["ok"] and st["cover_note"].startswith("I build dbt models")
+
+
+def test_detect_ats_and_form_urls():
+    assert AA.detect_ats("https://boards.greenhouse.io/fakeco/jobs/123")[0] == "greenhouse"
+    assert AA.detect_ats("https://job-boards.greenhouse.io/fakeco/jobs/123")[0] == "greenhouse"
+    assert AA.detect_ats("https://jobs.lever.co/fakeco/abc-123") == ("lever", "https://jobs.lever.co/fakeco/abc-123/apply")
+    assert AA.detect_ats("https://jobs.lever.co/fakeco/abc-123/apply")[1].count("/apply") == 1
+    assert AA.detect_ats("https://jobs.ashbyhq.com/fakeco/uuid-1") == ("ashby", "https://jobs.ashbyhq.com/fakeco/uuid-1/application")
+    assert AA.detect_ats("https://fakeco.com/careers?gh_jid=4455")[0] == "greenhouse_embed"
+    assert AA.detect_ats("https://www.linkedin.com/jobs/view/123")[0] == "linkedin"
+    assert AA.detect_ats("https://fakeco.wd1.myworkdayjobs.com/x")[0] is None
+
+
+LINKEDIN_EXTERNAL = """<html><body><code id="applyUrl" style="display: none"><!--"https://www.linkedin.com/jobs/view/externalApply/123?url=https%3A%2F%2Fjobs%2Elever%2Eco%2Ffakeco%2Fabc-123%3Flever-source%3DLinkedIn&amp;urlHash=x"--></code></body></html>"""
+LINKEDIN_EASY = """<html><body><button class="jobs-apply-button">Easy Apply</button></body></html>"""
+
+
+def test_linkedin_routes_to_the_external_ats_or_an_answer_sheet():
+    pages = []
+
+    def fetch(url):
+        pages.append(url)
+        return LINKEDIN_EXTERNAL
+    ats, url, note = AA.resolve_apply_url({"url": "https://www.linkedin.com/jobs/view/senior-data-engineer-at-fakeco-123?trk=x"}, fetch)
+    assert pages == ["https://www.linkedin.com/jobs/view/123/"]
+    assert ats == "lever" and url == "https://jobs.lever.co/fakeco/abc-123/apply?lever-source=LinkedIn", (ats, url)
+
+    conn = new_db()
+    job = add_job(conn, url="https://www.linkedin.com/jobs/view/456", status="queued", source="linkedin")
+    make_prep(job)
+    r = AA.fill_job(conn, job, settings=AA.DEFAULTS, bank=bank(), fetch=lambda u: LINKEDIN_EASY)
+    assert r["status"] == "needs_input" and "Easy Apply" in r["reason"], r
+    sheet = open(r["reason"].split("answer sheet at ")[1]).read()
+    assert "ana.example@example.com" in sheet and "I build dbt models" in sheet and "nothing was submitted" in sheet
+    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (job,)).fetchone()[0] == "needs_input"
+
+
+def test_outcome_report_counts_submitted_by_mode_and_ats():
+    conn = new_db()
+    auto = add_job(conn, status="interested")
+    review = add_job(conn, status="interested")
+    manual = add_job(conn, status="interested")
+    for j in (auto, review):
+        AA.set_status(conn, j, "submitted")
+    AA.log_attempt(conn, auto, "fill", "submitted", "auto", "lever")
+    AA.log_attempt(conn, review, "submit", "submitted", "review", "greenhouse")
+    AA.set_status(conn, review, "interviewing")
+    AA.set_status(conn, manual, "applied")
+    rep = tracking.outcome_report(conn)
+    assert rep["totals"]["applied"] == 3 and rep["totals"]["interviews"] == 1, rep
+    modes = {r["key"]: (r["applied"], r["interviews"]) for r in rep["by_apply_mode"]}
+    assert modes == {"full-auto": (1, 0), "review": (1, 1), "manual": (1, 0)}, modes
+    ats = {r["key"]: r["applied"] for r in rep["by_ats"]}
+    assert ats == {"lever": 1, "greenhouse": 1, "none": 1}, ats
+
+
+def test_submitted_today_counts_the_cap():
+    conn = new_db()
+    j = add_job(conn)
+    for _ in range(3):
+        AA.log_attempt(conn, j, "submit", "submitted", "review", "greenhouse")
+    AA.log_attempt(conn, j, "fill", "ready_to_submit", "review", "greenhouse")
+    assert AA.submitted_today(conn) == 3
+
+
+def test_settings_defaults_and_overrides():
+    path = os.path.join(tempfile.mkdtemp(), "config.json")
+    assert AA.load_settings(path)["daily_cap"] == 10
+    with open(path, "w") as f:
+        json.dump({"auto_apply": {"daily_cap": 3, "resume_path": "~/cv.pdf"}}, f)
+    s = AA.load_settings(path)
+    assert s["daily_cap"] == 3 and s["resume_path"] == os.path.expanduser("~/cv.pdf") and s["min_score"] == 60
+
+
+# --- browser: fixture forms ----------------------------------------------------------------------
+
+def browser_settings():
+    try:
+        import playwright.sync_api  # noqa: F401
+    except ImportError:
+        return None
+    exe = os.environ.get("JOBERATOR_CHROMIUM") or next(iter(sorted(glob.glob(os.path.join(
+        REAL_HOME, "Library/Caches/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell")), reverse=True)), "")
+    if not exe:
+        return None
+    return {**AA.DEFAULTS, "browser_executable": exe, "resume_path": RESUME, "daily_cap": 10,
+            "browser_profile": os.path.join(os.environ["HOME"], ".joberator", "browser", "profile")}
+
+
+def serve_fixtures():
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+    handler = functools.partial(Quiet, directory=FIXTURES)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def browser_tests(settings, base):
+    def job(conn, name):
+        j = add_job(conn, url=f"{base}/{name}.html", status="queued", source=name)
+        make_prep(j)
+        return j
+
+    def by_q(result):
+        return {f["question"].replace("*", "").replace("✱", "").strip(): f for f in result["fields"]}
+
+    # Greenhouse, review mode: consent checkbox is required and not banked -> needs_input
+    conn = new_db()
+    b = bank()
+    gh = job(conn, "greenhouse")
+    r = AA.fill_job(conn, gh, "review", settings, b)
+    assert r["status"] == "needs_input" and "consent" in r["reason"], r
+    assert os.path.exists(r["screenshot"])
+    # the human answers once; the bank keeps it; the next fill is clean
+    A.set_answer(b, "Yes", key="privacy_consent")
+    r = AA.fill_job(conn, gh, "review", settings, b)
+    assert r["status"] == "ready_to_submit", r
+    f = by_q(r)
+    assert f["First Name"]["answer"] == "Ana" and f["First Name"]["source"] == "bank:first_name"
+    assert f["Resume/CV"]["answer"] == "resume.pdf" and f["Resume/CV"]["source"] == "config:resume_path"
+    assert f["Are you legally authorized to work in the United States?"]["answer"] == "No"
+    assert f["Will you now or in the future require sponsorship for employment visa status (e.g. H-1B)?"]["answer"] == "Yes"
+    assert f["How many years of experience do you have with Python?"]["answer"] == "6+ years"
+    assert f["Are you open to working as an independent contractor?"]["answer"] == "Yes"
+    assert f["Cover Letter"]["source"] == "prep:cover_note"
+    assert f["How did you hear about this job?"]["outcome"] == "skipped"  # optional and not banked: left empty
+    assert f["Gender"]["answer"] == "Decline To Self Identify" and f["Veteran Status"]["answer"] == "I don't wish to answer"
+    assert f["Disability Status"]["answer"] == "I do not want to answer"
+    rows = conn.execute("SELECT question, answer, source, outcome FROM application_answers WHERE job_id = ?", (gh,)).fetchall()
+    assert any(r_["source"] == "default:decline" for r_ in rows) and len(rows) > 15
+    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (gh,)).fetchone()[0] == "ready_to_submit"
+    # review mode never submits; submit does, and verifies the confirmation page
+    r = AA.submit_job(conn, gh, settings=settings, bank=b)
+    assert r["status"] == "submitted" and r["reason"] == "confirmation page seen", r
+    assert AA.submit_job(conn, gh, settings=settings, bank=b)["reason"].startswith("submit needs")
+
+    # Lever: unknown required question -> needs_input, answered once -> ready; PT radio ranges
+    lv = job(conn, "lever")
+    r = AA.fill_job(conn, lv, "auto", settings, b)
+    assert r["status"] == "needs_input" and "favourite internal tool" in r["reason"], r
+    assert [p["question"] for p in AA.pending_questions(conn, lv)] == [
+        "What is your favourite internal tool at your current job?✱"]
+    A.set_answer(b, "Metabase", question="What is your favourite internal tool at your current job?✱")
+    # auto mode, cap already reached (1 submitted today, cap 1) -> falls back to review
+    r = AA.fill_job(conn, lv, "auto", {**settings, "daily_cap": 1}, b)
+    assert r["status"] == "ready_to_submit" and "daily cap" in r["reason"], r
+    f = by_q(r)
+    assert f["Quantos anos de experiência com dbt?"]["answer"] == "2 a 4 anos"
+    assert f["Full name"]["answer"] == "Ana Example" and f["Why do you want to join Fakeco?"]["source"] == "prep:cover_note"
+    assert f["Gender"]["answer"] == "Decline to self-identify"
+    # auto under the cap submits and verifies
+    r = AA.fill_job(conn, lv, "auto", settings, b)
+    assert r["status"] == "submitted", r
+    assert AA.last_attempt(conn, lv)["mode"] == "auto"
+
+    # Ashby: yes/no buttons, location text, optional pronouns left empty; auto submit
+    ab = job(conn, "ashby")
+    r = AA.fill_job(conn, ab, "auto", settings, b)
+    assert r["status"] == "submitted", r
+    f = by_q(r)
+    assert f["Do you require visa sponsorship to work in this role?"]["answer"] == "No"
+    assert f["Pronouns"]["outcome"] == "skipped" and f["Location"]["answer"].startswith("Sao Paulo")
+
+    # captcha -> needs_input, never bypassed
+    cp = job(conn, "captcha")
+    r = AA.fill_job(conn, cp, "auto", settings, b)
+    assert r["status"] == "needs_input" and r["reason"].startswith("captcha"), r
+
+    rep = tracking.outcome_report(conn)
+    assert {x["key"]: x["applied"] for x in rep["by_apply_mode"]} == {"review": 1, "full-auto": 2}, rep["by_apply_mode"]
+    print("ok browser fixtures (greenhouse, lever, ashby, captcha)")
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    for name, fn in tests:
+        fn()
+        print(f"ok {name}")
+    settings = browser_settings()
+    if settings is None:
+        print("SKIP browser fixtures: Playwright or a Chromium build is not installed")
+    else:
+        srv, base = serve_fixtures()
+        try:
+            browser_tests(settings, base)
+        finally:
+            srv.shutdown()
+    shutil.rmtree(os.environ["HOME"], ignore_errors=True)
