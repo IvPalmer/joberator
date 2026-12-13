@@ -221,31 +221,53 @@ def test_eligibility_from_brazil():
     assert "blocked" not in bd and bd["eligibility"]["status"] == "eligible"
 
 
-def test_eligibility_needs_an_affirmative_hiring_scope():
+# Every example from the reviews: precision over recall, so anything not clearly about where the
+# applicant may be is uncertain.
+ELIGIBILITY_CASES = [
+    ("This role is not open to candidates in Brazil.", "excluded"),
+    ("We cannot hire in Brazil at this time.", "excluded"),
+    ("Remote across LATAM, excluding Brazil.", "excluded"),
+    ("Open to all of South America except Brazil.", "excluded"),
+    ("Não aceitamos candidatos do Brasil para esta vaga.", "excluded"),
+    ("Must reside in the US to support clients in Brazil.", "excluded"),
+    ("Candidates must be located outside Brazil.", "excluded"),
+    ("Open only to applicants outside of Brazil.", "excluded"),
+    ("Our customers are in Brazil.", "uncertain"),
+    ("Our customers are in Brazil and Mexico.", "uncertain"),
+    ("We recently opened an office in São Paulo, Brazil.", "uncertain"),
+    ("You will support our LATAM clients.", "uncertain"),
+    ("Our clients are based in Brazil. Fully remote role.", "uncertain"),
+    ("Our engineering team is located in Brazil.", "uncertain"),
+    ("We have offices across LATAM.", "uncertain"),
+    ("A Brazil-based fintech is hiring.", "uncertain"),
+    ("You will support clients based in Brazil.", "uncertain"),
+    ("Candidates will work with a team located in Brazil.", "uncertain"),
+    ("Based in Brazil, you will collaborate with teams outside Brazil.", "uncertain"),
+    ("Based in Brazil, you must work with teams outside Brazil.", "uncertain"),
+    ("Remote position.", "uncertain"),
+    ("We are hiring in Brazil.", "eligible"),
+    ("Brasil-based candidates welcome.", "eligible"),
+    ("Remote from Brazil or Argentina.", "eligible"),
+    ("Open to candidates in Brazil.", "eligible"),
+    ("Must be based in Mexico or Brazil", "eligible"),
+    ("Must be based in the US, Canada or LATAM", "eligible"),
+    ("Remote, open to candidates in LATAM.", "eligible"),
+    ("Remote from anywhere in LATAM", "eligible"),
+    ("Remote - Brazil", "eligible"),
+    ("We are hiring in Brazil and do not require candidates to live outside Brazil.", "eligible"),
+    ("Candidates must not be located outside Brazil.", "eligible"),
+    ("Vaga remota para profissionais de todo o Brasil.", "eligible"),
+]
+
+
+def test_eligibility_cases_from_reviews():
     home = "São Paulo, Brazil"
-    for t in ["This role is not open to candidates in Brazil.", "We cannot hire in Brazil at this time.",
-              "Remote across LATAM, excluding Brazil.", "Open to all of South America except Brazil.",
-              "Não aceitamos candidatos do Brasil para esta vaga."]:
-        e = eligibility(t, "Data Engineer", home=home)
-        assert e["status"] == "excluded" and e["evidence"] in t, (t, e)
-    for t in ["Our customers are in Brazil and Mexico.", "We recently opened an office in São Paulo, Brazil.",
-              "You will support our LATAM clients."]:
-        assert eligibility(t, "Data Engineer", home=home)["status"] == "uncertain", t
-    for t in ["We are hiring in Brazil.", "Brasil-based candidates welcome.", "Remote from Brazil or Argentina.",
-              "Open to candidates in Brazil.", "Must be based in Mexico or Brazil"]:
-        e = eligibility(t, "Data Engineer", home=home)
-        assert e["status"] == "eligible" and "Brazil" in e["signals"], (t, e)
-    # "based in Brazil" must describe the applicant, not clients, offices or teams
-    for t in ["Our clients are based in Brazil. Fully remote role.", "Our engineering team is located in Brazil.",
-              "We have offices across LATAM.", "A Brazil-based fintech is hiring."]:
-        assert eligibility(t, "Data Engineer", home=home)["status"] == "uncertain", t
-    # "outside Brazil" excludes only as a requirement on the applicant
-    for t in ["Based in Brazil, you will collaborate with teams outside Brazil.",
-              "We are hiring in Brazil and do not require candidates to live outside Brazil.",
-              "Candidates must not be located outside Brazil."]:
-        assert eligibility(t, "Data Engineer", home=home)["status"] == "eligible", t
-    for t in ["Candidates must be located outside Brazil.", "Open only to applicants outside of Brazil."]:
-        assert eligibility(t, "Data Engineer", home=home)["status"] == "excluded", t
+    wrong = [(t, want, e) for t, want in ELIGIBILITY_CASES
+             if (e := eligibility(t, "Data Engineer", home=home))["status"] != want]
+    assert not wrong, "\n".join(map(str, wrong))
+    for t, want in ELIGIBILITY_CASES:
+        if want != "uncertain":
+            assert eligibility(t, "Data Engineer", home=home)["evidence"] in t, t
     # naming Brazil elsewhere in the sentence does not lift a US restriction
     t = "Must reside in the US to support clients in Brazil."
     assert work_auth_blocker(t, home) and eligibility(t, "x", home=home)["status"] == "excluded"
