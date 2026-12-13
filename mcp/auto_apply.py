@@ -350,7 +350,7 @@ EXTRACT_JS = r"""
     return titleIn(box(el)) || el.getAttribute('placeholder') || el.name || ''; };
   const req = (el, label) => !!(el.required || el.getAttribute('aria-required') === 'true' || /[*✱]/.test(label)
       || (box(el) && /\brequired\b/.test(box(el).className || '')));
-  let n = 0; const id = el => { if (!el.dataset.jb) el.dataset.jb = 'f' + (n++); return el.dataset.jb; };
+  let n = window.__jbn || 0; const id = el => { if (!el.dataset.jb) el.dataset.jb = 'f' + (n++); return el.dataset.jb; };
   const fields = [], groups = {};
   for (const el of root.querySelectorAll('input, select, textarea')) {
     const type = (el.getAttribute('type') || el.tagName).toLowerCase();
@@ -387,6 +387,7 @@ EXTRACT_JS = r"""
     fields.push({type: 'buttons', label, required: /[*✱]/.test(label) || /required/.test(c.className || ''),
                  options: btns.map(b => ({label: text(b), id: id(b)}))});
   }
+  window.__jbn = n;
   for (const g of Object.values(groups)) {
     if (g.type === 'checkbox' && g.options.length === 1) { g.type = 'checkbox_single';
       if (!g.label) g.label = g.options[0].label; }
@@ -595,69 +596,112 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     back as intended, or a prefill on a field the bank cannot answer that cannot be cleared, or any
     prefill on a required one, becomes needs_input.
     """
-    log = []
-    for f in page.evaluate(EXTRACT_JS):
-        question = f.get("label") or f.get("name") or "(unlabelled)"
-        if f["type"] == "file" and bank_mod.fold(question) in ("attach", "upload", "choose file", "browse", "select file"):
-            question = f"{f.get('name') or 'file'} (file upload)"
-        entry = {"question": question, "type": f["type"], "required": bool(f.get("required")), "answer": None, "source": None}
-        if f["type"] == "password":
-            entry.update(outcome="needs_input", source="login wall")
-            log.append(entry)
+    log, seen = [], set()
+    for _ in range(3):  # filling can reveal more questions (conditional fields): answer those too
+        new = [f for f in page.evaluate(EXTRACT_JS) if _fid(f) not in seen]
+        for f in new:
+            seen.add(_fid(f))
+            log.append(_process_field(page, f, bank, cover_note, resume_path))
+        if not new:
+            break
+        # let change/blur handlers run before looking again
+        page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+        page.wait_for_timeout(300)
+    if any(_fid(f) not in seen for f in page.evaluate(EXTRACT_JS)):
+        log.append({"question": "(form)", "type": "form", "required": True, "answer": None,
+                    "source": "the form keeps adding questions", "outcome": "needs_input"})
+    # once everything settled, every field must still hold what was verified (change handlers)
+    for e in log:
+        f = e.pop("_f", None)
+        expected = e.pop("_value", None)
+        if f is None or e["outcome"] == "needs_input":
             continue
-        if f["type"] == "file":
-            key, _ = bank_mod.classify(question)
-            if key == "resume" or re.search(r"resume|\bcv\b|curr", (f.get("name") or "") + " " + question, re.I):
-                answer, source = (resume_path, "config:resume_path") if resume_path and os.path.exists(resume_path) \
-                    else (None, "no resume_path configured")
-            else:
-                answer, source = None, "file upload not in the bank"
-        else:
-            answer, source = bank_mod.resolve(question, bank, f["type"], cover_note)
-        entry["source"] = source
-        intended = None
-        if answer is not None:
-            try:
-                outcome, intended = _fill_field(page, f, answer)
-            except Exception as e:  # noqa: BLE001 - a field we could not operate goes to the human
-                outcome, source = "needs_input", f"{source}; could not fill: {str(e).splitlines()[0][:120]}"
-            if outcome == "needs_input" and source == entry["source"] and answer != bank_mod.DECLINE_MARK:
-                source = f"{source}; no offered option matches '{answer}'"
-            entry["source"] = source
         try:
-            value = _read_value(page, f, intended if f["type"] == "file" else None)
-            if intended is None and value:  # a prefill the bank cannot vouch for
-                _clear_field(page, f)
-                value = _read_value(page, f)
-                if value:
-                    entry["source"] = f"{entry['source']}; prefilled '{value[:60]}' that could not be cleared"
-        except Exception as e:  # noqa: BLE001
-            value, entry["source"] = None, f"{entry['source']}; could not read the field back: {str(e).splitlines()[0][:80]}"
-        if intended is not None and value is not None and bank_mod.fold(value) == bank_mod.fold(intended):
-            entry["outcome"] = "filled"
-        elif intended is not None:
-            entry["outcome"] = "needs_input"
-            if value is not None:
-                entry["source"] = f"{entry['source']}; reads back '{value[:60]}', not '{str(intended)[:60]}'"
-                if not entry["required"]:  # an optional field we cannot verify is left empty instead
-                    try:
-                        _clear_field(page, f)
-                        value = _read_value(page, f)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if value == "":
-                        entry["outcome"], entry["source"] = "skipped", entry["source"] + "; cleared"
-        elif value:  # unclearable prefill, or unreadable
-            entry["outcome"] = "needs_input"
-        elif value is None:
-            entry["outcome"] = "needs_input"
-        else:
-            entry["outcome"] = "needs_input" if entry["required"] else "skipped"
-        entry["answer"] = value
-        if f["type"] == "file" and value and answer:
-            entry["answer"] = f"{value} sha256:{_sha256(answer)}"
-        log.append(entry)
+            now = _read_value(page, f, expected if f["type"] == "file" else None)
+        except Exception:  # noqa: BLE001
+            now = None
+        if now is None or not _same(now, expected or "", f["type"]):
+            e["outcome"] = "needs_input"
+            e["source"] = f"{e['source']}; changed to '{(now or '')[:60]}' after the form settled"
     return log
+
+
+def _fid(f: dict) -> str:
+    return f.get("id") or (f.get("options") or [{}])[0].get("id", "")
+
+
+OPTION_TYPES = ("select", "radio", "buttons", "checkbox", "checkbox_single", "combobox")
+
+
+def _same(value: str, expected: str, field_type: str) -> bool:
+    """Exact (trimmed) for typed text; case and spacing ignored only for option labels."""
+    if field_type in OPTION_TYPES:
+        return " ".join(value.split()).lower() == " ".join(str(expected).split()).lower()
+    return value.strip() == str(expected).strip()
+
+
+def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str) -> dict:
+    question = f.get("label") or f.get("name") or "(unlabelled)"
+    if f["type"] == "file" and bank_mod.fold(question) in ("attach", "upload", "choose file", "browse", "select file"):
+        question = f"{f.get('name') or 'file'} (file upload)"
+    entry = {"question": question, "type": f["type"], "required": bool(f.get("required")), "answer": None, "source": None}
+    if f["type"] == "password":
+        entry.update(outcome="needs_input", source="login wall")
+        return entry
+    if f["type"] == "file":
+        key, _ = bank_mod.classify(question)
+        if key == "resume" or re.search(r"resume|\bcv\b|curr", (f.get("name") or "") + " " + question, re.I):
+            answer, source = (resume_path, "config:resume_path") if resume_path and os.path.exists(resume_path) \
+                else (None, "no resume_path configured")
+        else:
+            answer, source = None, "file upload not in the bank"
+    else:
+        labels = f.get("options") if f["type"] == "select" else [o["label"] for o in f.get("options") or []]
+        answer, source = bank_mod.resolve(question, bank, f["type"], cover_note, labels or None)
+    entry["source"] = source
+    intended = None
+    if answer is not None:
+        try:
+            outcome, intended = _fill_field(page, f, answer)
+        except Exception as e:  # noqa: BLE001 - a field we could not operate goes to the human
+            outcome, source = "needs_input", f"{source}; could not fill: {str(e).splitlines()[0][:120]}"
+        if outcome == "needs_input" and source == entry["source"] and answer != bank_mod.DECLINE_MARK:
+            source = f"{source}; no offered option matches '{answer}'"
+        entry["source"] = source
+    try:
+        value = _read_value(page, f, intended if f["type"] == "file" else None)
+        if intended is None and value:  # a prefill the bank cannot vouch for
+            _clear_field(page, f)
+            value = _read_value(page, f)
+            if value:
+                entry["source"] = f"{entry['source']}; prefilled '{value[:60]}' that could not be cleared"
+    except Exception as e:  # noqa: BLE001
+        value, entry["source"] = None, f"{entry['source']}; could not read the field back: {str(e).splitlines()[0][:80]}"
+    if intended is not None and value is not None and _same(value, intended, f["type"]):
+        entry["outcome"] = "filled"
+    elif intended is not None:
+        entry["outcome"] = "needs_input"
+        if value is not None:
+            entry["source"] = f"{entry['source']}; reads back '{value[:60]}', not '{str(intended)[:60]}'"
+            if not entry["required"]:  # an optional field we cannot verify is left empty instead
+                try:
+                    _clear_field(page, f)
+                    value = _read_value(page, f)
+                except Exception:  # noqa: BLE001
+                    pass
+                if value == "":
+                    entry["outcome"], entry["source"] = "skipped", entry["source"] + "; cleared"
+    elif value:  # unclearable prefill, or unreadable
+        entry["outcome"] = "needs_input"
+    elif value is None:
+        entry["outcome"] = "needs_input"
+    else:
+        entry["outcome"] = "needs_input" if entry["required"] else "skipped"
+    entry["answer"] = value
+    entry["_f"], entry["_value"] = f, value
+    if f["type"] == "file" and value and answer:
+        entry["answer"] = f"{value} sha256:{_sha256(answer)}"
+    return entry
 
 
 def review_only(fields) -> list:
@@ -668,7 +712,8 @@ def review_only(fields) -> list:
 
 
 SUCCESS_JS = {
-    "greenhouse": "() => !!document.querySelector('#application_confirmation, [data-testid=\"confirmation\"]')",
+    "greenhouse": "() => [...document.querySelectorAll('#application_confirmation, [data-testid=\"confirmation\"]')]"
+                  ".some(e => e.offsetParent !== null)",
     "lever": "() => false",
     "ashby": "() => [...document.querySelectorAll('.ashby-application-form-success-container')]"
              ".some(e => e.offsetParent !== null)",
@@ -685,11 +730,21 @@ FORM_ERRORS_JS = r"""
 """
 
 
-def _ats_success(page, ats: str) -> bool:
+FORM_SHOWN_JS = r"""
+() => [...document.querySelectorAll('input:not([type=hidden]), textarea, select')].some(el => {
+  const s = getComputedStyle(el); const r = el.getBoundingClientRect();
+  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0; })
+"""
+
+
+def _ats_success(page, ats: str, form_url: str = "") -> bool:
+    """The ATS's own success state: its confirmation URL (changed from the form's) or a visible
+    success element, and in both cases no form field still showing."""
     url_rx = SUCCESS_URL.get(ats)
-    if url_rx and url_rx.search(urllib.parse.urlparse(page.url).path):
-        return True
-    return bool(page.evaluate(SUCCESS_JS.get(ats, "() => false")))
+    by_url = bool(url_rx and url_rx.search(urllib.parse.urlparse(page.url).path) and page.url != form_url)
+    if not (by_url or page.evaluate(SUCCESS_JS.get(ats, "() => false"))):
+        return False
+    return not page.evaluate(FORM_SHOWN_JS)
 
 
 def _submit_and_verify(page, ats: str, timeout_ms: int = 20000):
@@ -710,6 +765,7 @@ def _submit_and_verify(page, ats: str, timeout_ms: int = 20000):
             break
     if btn is None:
         return "failed", "no submit button found (nothing was clicked)"
+    form_url = page.url
     btn.click()
     waited, errors = 0, []
     while waited < timeout_ms:
@@ -717,7 +773,7 @@ def _submit_and_verify(page, ats: str, timeout_ms: int = 20000):
         waited += 500
         try:
             errors = page.evaluate(FORM_ERRORS_JS)
-            success = _ats_success(page, ats)
+            success = _ats_success(page, ats, form_url)
         except Exception:  # noqa: BLE001 - navigating
             continue
         if success and not errors:

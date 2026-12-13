@@ -98,17 +98,23 @@ def test_classify_english_and_portuguese():
 def test_resolve_uses_only_the_bank():
     b = bank()
     assert A.resolve("Email *", b) == ("ana.example@example.com", "bank:email")
-    # authorization and sponsorship only for one named country the bank holds (or the residence country)
-    assert A.resolve("Will you require H-1B sponsorship to work in the U.S.?", b)[0] == "Yes"
-    assert A.resolve("Are you legally authorized to work in the United States?", b)[0] == "No"
+    # authorization and sponsorship only for exact templates naming one banked country
+    assert A.resolve("Are you legally authorized to work in the United States?*", b)[0] == "No"
+    assert A.resolve("Will you now or in the future require sponsorship to work in the U.S.?", b)[0] == "Yes"
     assert A.resolve("Do you require visa sponsorship to work in Brazil?", b) == ("No", "bank:work_authorization.brazil.sponsorship")
-    assert A.resolve("Will you require sponsorship to remain in your current location?", b)[0] == "No"
-    for q in ("Do you require visa sponsorship for this role?",            # no country: ambiguous
+    for q in ("Do you require visa sponsorship for this role?",            # no country
               "Do you require visa sponsorship to work in Canada?",        # a country the bank does not hold
               "Are you authorized to work in the US without sponsorship?",  # two questions in one
-              "Are you authorized to work for us?",                         # "us" is not the US
-              "Can you work in Brazil or Portugal without a visa?"):        # two countries
+              "Can you work in the United States without requiring a visa?",
+              "Are you not authorized to work in Brazil?",                  # negation
+              "Are you authorized to work in South America?",               # a region
+              "Are you authorized to work for us?",
+              "Will you require sponsorship to remain in your current location?"):
         assert A.resolve(q, b)[0] is None, (q, A.resolve(q, b))
+    # the human's answer is kept for that exact question (and option set) and comes first
+    A.set_answer(b, "No", question="Can you work in the United States without requiring a visa?", options=["Yes", "No"])
+    assert A.resolve("Can you work in the United States without requiring a visa?*", b, "select", options=["No", "Yes"]) == ("No", "bank:question")
+    assert A.resolve("Can you work in the United States without requiring a visa?", b, "select", options=["Y", "N"])[0] is None
     assert A.resolve("How many years of experience with Python?", b) == ("6", "bank:years_by_technology.python")
     assert A.resolve("How many years of experience with Rust?", b)[0] is None  # unknown tech: ask
     # salary: the banked currency only; a number field must name currency and period
@@ -120,6 +126,9 @@ def test_resolve_uses_only_the_bank():
     # same currency, other period: exact conversion, marked converted (review-only)
     assert A.resolve("Expected monthly salary (USD)", b, "number") == ("7500", "bank:salary converted year->month")
     assert A.resolve("Hourly rate in USD", b, "number")[0] is None
+    nb = bank()
+    nb["answers"]["salary"].pop("period")  # never assume annual
+    assert A.resolve("What are your salary expectations?", nb)[0] is None
     assert A.resolve("Gender", b) == (A.DECLINE_MARK, "default:decline")
     # how did you hear / referral / background check / consent: the human, unless banked
     for q in ("How did you hear about us?", "Were you referred?", "Background check consent", "I agree to the privacy policy"):
@@ -318,7 +327,7 @@ def browser_tests(settings, base):
     assert f["First Name"]["answer"] == "Ana" and f["First Name"]["source"] == "bank:first_name"
     assert f["Resume/CV"]["answer"] == f"resume.pdf sha256:{AA._sha256(RESUME)}", f["Resume/CV"]
     assert f["Are you legally authorized to work in the United States?"]["answer"] == "No"
-    assert f["Will you now or in the future require sponsorship for employment visa status (e.g. H-1B)?"]["answer"] == "Yes"
+    assert f["Will you now or in the future require sponsorship to work in the United States?"]["answer"] == "Yes"
     assert f["How many years of experience do you have with Python?"]["answer"] == "6+ years"
     assert f["Are you open to working as an independent contractor?"]["answer"] == "Yes"
     assert f["Cover Letter"]["source"] == "prep:cover_note"
@@ -374,7 +383,7 @@ def browser_tests(settings, base):
     r = AA.fill_job(conn, ab, "auto", {**settings, "daily_cap": 4}, b)
     assert r["status"] == "submitted", r
     f = by_q(r)
-    assert f["Will you require visa sponsorship to remain in your current country of residence?"]["answer"] == "No"
+    assert f["Do you require visa sponsorship to work in Brazil?"]["answer"] == "No"
     assert f["Pronouns"]["outcome"] == "skipped" and f["Location"]["answer"].startswith("Sao Paulo")
     # the cap (4 submitted today) sends the next one to review
     ab2 = job(conn, "ashby")
@@ -415,6 +424,22 @@ def browser_tests(settings, base):
     AA.set_status(conn, un, "interested")  # the human checked; queueing it again lifts the quarantine
     AA.queue(conn, {**AA.DEFAULTS, "min_score": 60})
     assert not AA.quarantined(conn, un)
+
+    # round 2 #2/#3: values are compared exactly, and again once every change handler has run
+    hb = bank()
+    hb["answers"]["last_name"] = "Exa-mple"
+    hd = job(conn, "gh-handler")
+    r = AA.fill_job(conn, hd, "auto", settings, hb)
+    f = by_q(r)
+    assert r["status"] == "needs_input", r
+    assert f["Last Name"]["outcome"] == "needs_input" and "reads back 'Exa_mple'" in f["Last Name"]["source"], f["Last Name"]
+    assert f["First Name"]["outcome"] == "needs_input" and "Someone Else" in f["First Name"]["source"], f["First Name"]
+    assert f["Referral code"]["outcome"] == "skipped" and f["Referral code"]["answer"] == "", f  # revealed later, cleared
+
+    # round 2 #4: a hidden confirmation element on the form page is not success
+    hc = job(conn, "gh-hidden-confirm")
+    r = AA.fill_job(conn, hc, "auto", {**settings, "daily_cap": 99}, b)
+    assert r["status"] == "needs_input" and r["reason"].startswith("submission outcome unknown"), r
 
     # captcha -> needs_input, never bypassed
     cp = job(conn, "captcha")

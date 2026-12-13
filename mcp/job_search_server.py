@@ -1250,19 +1250,21 @@ def apply_submit(job_id: int) -> str:
 
 
 @mcp.tool()
-def apply_set_answer(answer: str, key: str = "", question: str = "") -> str:
+def apply_set_answer(answer: str, key: str = "", question: str = "", options: str = "") -> str:
     """Store the user's own answer in the answer bank (~/.joberator/answers.json).
 
     Args:
         answer: The user's answer, as they gave it. Never invent one.
         key: A canonical key (e.g. notice_period, how_did_you_hear, privacy_consent)
         question: Or the exact form question it answers
+        options: The question's offered options separated by | (keys the answer to that option set)
     """
     import answers
     if not (key or question):
         return "Pass a key or the exact question."
     bank = answers.load_bank()
-    answers.set_answer(bank, answer, key=key or None, question=question or None)
+    answers.set_answer(bank, answer, key=key or None, question=question or None,
+                       options=options.split("|") if options else None)
     answers.save_bank(bank)
     return f"Saved under {'answers.' + key if key else 'questions'}."
 

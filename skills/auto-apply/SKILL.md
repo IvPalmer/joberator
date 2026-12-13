@@ -18,7 +18,7 @@ Apply to a few good jobs well, not to many. Every answer on a form comes from th
 
 ## Setup (once)
 
-1. Copy `mcp/answers.example.json` to `~/.joberator/answers.json`; fill it in with the user (their words, not yours). `work_authorization` holds `authorized` and `sponsorship` per country; a question is answered only when it names one banked country (or the country of residence). A question with no country, an unbanked country, or authorization and sponsorship together goes to the user. Salary is answered only in the banked currency; a number field must name the currency and period.
+1. Copy `mcp/answers.example.json` to `~/.joberator/answers.json`; fill it in with the user (their words, not yours). `work_authorization` holds `authorized` and `sponsorship` per country; only two exact templates are answered from it ("Are you (legally) authorized to work in <country>?", "Will/Do you (now or in the future) require (visa) sponsorship to work in <country>?"); every other wording goes to the user, whose answer is kept for that exact question and option set (`answers set --question ... --options 'Yes|No'`). The salary needs an explicit period. Salary is answered only in the banked currency; a number field must name the currency and period.
 2. In `~/.joberator/config.json`, set `"auto_apply": {"resume_path": "~/path/to/resume.pdf", "min_score": 60, "daily_cap": 10}`.
 3. Playwright: `pip install playwright && python -m playwright install chromium` in the Python that runs joberator (the MCP venv for the tools and dashboard).
 
