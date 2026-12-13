@@ -201,24 +201,28 @@ def _run_tables(conn):
                     finished_at TEXT, total INTEGER, new INTEGER, failures TEXT)""")
 
 
-def record_run(jobs, queries, kind="search"):
-    """Mark each job new unless one of its URLs came up in an earlier run, and store the run.
+def record_run(jobs, queries, kind="search", shown=None):
+    """Mark each job new unless one of its URLs was shown by an earlier run, and store the run.
 
     jobs: scored dicts with url and also_on (each gets "new" and "first_seen"); queries: the
-    board notes, whose errors become the run's failures. Returns the run summary.
+    board notes, whose errors become the run's failures; shown: how many of jobs the run returns.
+    Only those are marked seen, so a new job cut off by the limit is still new next time.
+    Returns the run summary.
     """
     now = datetime.now().isoformat(timespec="seconds")
     failures = [{"board": q["query"], "error": q["error"]} for q in queries if q.get("error")]
     conn = sqlite3.connect(DB_PATH)
     _run_tables(conn)
     new = 0
-    for job in jobs:
+    for i, job in enumerate(jobs):
         urls = [u for u in [job.get("url")] + [o["url"] for o in job.get("also_on", [])] if u]
         seen = [r[0] for r in conn.execute(
             f"SELECT first_seen FROM seen_jobs WHERE url IN ({','.join('?' * len(urls))})", urls)] if urls else []
         job["new"], job["first_seen"] = not seen, min(seen) if seen else now
         new += job["new"]
-        conn.executemany("INSERT OR IGNORE INTO seen_jobs VALUES (?, ?)", [(u, job["first_seen"]) for u in urls])
+        if shown is None or i < shown:
+            conn.executemany("INSERT OR IGNORE INTO seen_jobs VALUES (?, ?)",
+                             [(u, job["first_seen"]) for u in urls])
     conn.execute("INSERT INTO runs (kind, finished_at, total, new, failures) VALUES (?, ?, ?, ?, ?)",
                  (kind, now, len(jobs), new, json.dumps(failures)))
     conn.commit()
@@ -408,7 +412,7 @@ def run_search(params, kind="search"):
     scored_jobs = merge_duplicates(scored_jobs)
     # US-only roles go last, whatever they score
     scored_jobs.sort(key=lambda x: ("blocked" not in x["breakdown"], x["score"]), reverse=True)
-    run = record_run(scored_jobs, queries_used, kind)
+    run = record_run(scored_jobs, queries_used, kind, shown=50)
 
     return {
         "jobs": scored_jobs[:50],

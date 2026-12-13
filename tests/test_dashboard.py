@@ -177,6 +177,14 @@ def test_record_run_counts_a_copy_on_another_board_as_seen():
     assert run["failures"] == [{"board": "a (lever)", "error": "timeout"}]
 
 
+def test_jobs_past_the_shown_ones_stay_new():
+    jobs = [{"url": f"https://z/{i}", "also_on": []} for i in range(3)]
+    assert kanban.record_run(jobs, [], shown=2)["new"] == 3
+    jobs = [{"url": f"https://z/{i}", "also_on": []} for i in range(3)]
+    run = kanban.record_run(jobs, [])
+    assert [j["new"] for j in jobs] == [False, False, True] and run["new"] == 1, jobs
+
+
 def test_scheduler_saves_matches_and_records_the_run():
     import time
     for job in kanban.get_jobs():
