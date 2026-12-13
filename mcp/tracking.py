@@ -20,7 +20,8 @@ def ensure_schema(conn):
     """Create the jobs and status_history tables, add missing columns and the history triggers.
 
     Safe to run on every start and on databases made by older versions. Every status a job
-    takes, whoever writes it (dashboard or MCP server), lands in status_history.
+    takes, whoever writes it (dashboard or MCP server), lands in status_history. A database
+    without history gets a baseline row per job, with from_status = to_status = its status.
     """
     conn.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
@@ -42,6 +43,8 @@ def ensure_schema(conn):
     added = [name for name in JOB_COLUMNS if name not in cols]
     for name in added:
         conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {JOB_COLUMNS[name]}")
+    had_history = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'status_history'").fetchone()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS status_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,6 +65,9 @@ def ensure_schema(conn):
             DELETE FROM status_history WHERE job_id = OLD.id;
         END;
     """)
+    if not had_history:  # history starts with where each job already is (from = to marks the baseline)
+        conn.execute("INSERT INTO status_history (job_id, from_status, to_status) "
+                     "SELECT id, status, status FROM jobs WHERE status IS NOT NULL")
     conn.commit()
     return added
 
@@ -81,13 +87,13 @@ def score_band(score, version) -> str:
 def outcome_report(conn) -> dict:
     """Applications and interviews by source, score band and resume variant.
 
-    A job counts as applied once it reached applied, interviewing or offered (current status or
-    history), and as an interview once it reached interviewing or offered. A rejected job saved
+    A job counts as applied once it reached applied, interviewing or offered (current status, or
+    any from or to status in its history, so applied -> archived still counts), and as an interview once it reached interviewing or offered. A rejected job saved
     before history existed (its history does not start at the save) counts as applied.
     """
     reached, tracked = {}, set()
     for job_id, before, status in conn.execute("SELECT job_id, from_status, to_status FROM status_history"):
-        reached.setdefault(job_id, set()).add(status)
+        reached.setdefault(job_id, set()).update({before, status} - {None})
         if before is None:
             tracked.add(job_id)
     groups = {"source": {}, "score_band": {}, "resume_variant": {}}

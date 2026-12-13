@@ -234,6 +234,28 @@ def test_old_database_is_migrated_and_keeps_its_rows():
     conn.close()
 
 
+def test_outcomes_count_stages_a_job_has_left():
+    import sqlite3
+    import tracking
+    conn = sqlite3.connect(os.path.join(tempfile.mkdtemp(), "old.db"))
+    conn.execute("""CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    company TEXT NOT NULL, source TEXT, status TEXT DEFAULT 'interested')""")
+    conn.executemany("INSERT INTO jobs (title, company, source, status) VALUES (?, 'Acme', 'linkedin', ?)",
+                     [("Applied", "applied"), ("Interviewing", "interviewing"), ("Saved", "interested")])
+    tracking.ensure_schema(conn)
+    # history begins with where each job already was
+    assert conn.execute("SELECT job_id, from_status, to_status FROM status_history ORDER BY job_id").fetchall() == [
+        (1, "applied", "applied"), (2, "interviewing", "interviewing"), (3, "interested", "interested")]
+    assert tracking.ensure_schema(conn) == [] and conn.execute("SELECT COUNT(*) FROM status_history").fetchone() == (3,)
+    conn.execute("UPDATE jobs SET status = 'archived' WHERE id = 1")
+    conn.execute("UPDATE jobs SET status = 'rejected' WHERE id = 2")
+    assert tracking.outcome_report(conn)["totals"] == {"applied": 2, "interviews": 1, "rate": 0.5}
+    # even without the baseline row, the stage a job moved from counts
+    conn.execute("DELETE FROM status_history WHERE from_status = to_status")
+    assert tracking.outcome_report(conn)["totals"] == {"applied": 2, "interviews": 1, "rate": 0.5}
+    conn.close()
+
+
 def test_status_history_and_outcome_report():
     for job in kanban.get_jobs():
         kanban.delete_job(job["id"])
