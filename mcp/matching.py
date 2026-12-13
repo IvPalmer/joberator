@@ -205,20 +205,29 @@ _BRAZIL = r"bra[sz]il"
 _LATAM = r"latam|latin america|america latina|south america|the americas"
 
 
+_APPLICANT = r"you|candidates?|applicants?|professionals?|people|talent|individuals?|anyone|engineers?|developers?|analysts?|contractors?"
+
+
 def _hiring_in(place: str) -> str:
-    """Text that hires in a place, not text that merely names it ("clients in Brazil")."""
+    """Text that hires the applicant in a place, not text that merely names it ("clients based in Brazil")."""
     return (rf"\b(?:open to|hiring|hire|recruiting|accepting|welcome|eligible|authori[sz]ed to work)"
             rf"[^.;\n]{{0,40}}?\b(?:in|from)\b[^.;\n]{{0,25}}?\b(?:{place})\b"
-            rf"|\b(?:based|located|residing|reside|living|live|remote|work(?:ing)?)\s+(?:in|from)\b[^.;\n]{{0,25}}?\b(?:{place})\b"
-            rf"|\b(?:{place})[- ]based\b|\bremote\b\W{{1,3}}(?:{place})\b|\b(?:{place})\W{{1,3}}remote\b"
-            rf"|\b(?:anywhere in|across|throughout|within)\s+(?:the\s+)?(?:{place})\b")
+            rf"|(?:\b(?:{_APPLICANT}|must|should|need to|open to)\b[^.;\n]{{0,30}}?|^\W*)"
+            rf"\b(?:based|located|residing|reside|living|live)\s+(?:in|from)\b[^.;\n]{{0,25}}?\b(?:{place})\b"
+            rf"|\b(?:remote|work(?:ing)?)\s+from\b[^.;\n]{{0,25}}?\b(?:{place})\b"
+            rf"|\b(?:{place})[- ]based (?:{_APPLICANT})\b|\bremote\b\W{{1,3}}(?:{place})\b|\b(?:{place})\W{{1,3}}remote\b"
+            rf"|\banywhere in\s+(?:the\s+)?(?:{place})\b"
+            rf"|\b(?:must not|cannot|can't)\s+(?:\w+\s+){{0,2}}outside(?: of)?\s+(?:the\s+)?(?:{place})\b"
+            rf"|\b(?:remote|hiring|hire|open|{_APPLICANT})\b[^.;\n]{{0,20}}\b(?:across|throughout|within)\s+(?:the\s+)?(?:{place})\b")
 
 
 # Text that closes the role to Brazil (or all of Latin America), checked on folded text.
 _NOT_BRAZIL = (rf"\bnot\b[^.;\n]{{0,40}}\b(?:open|available|eligible|hiring|accepting|considering)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL}|{_LATAM})\b"
                rf"|\b(?:cannot|can't|can not|unable to|do not|don't|will not|won't)\s+(?:\w+\s+){{0,2}}"
                rf"(?:hire|employ|accept|consider|support)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL}|{_LATAM})\b"
-               rf"|\b(?:excluding|except(?: for)?|other than|outside(?: of)?|apart from)\s+(?:the\s+)?(?:{_BRAZIL})\b"
+               rf"|\b(?:excluding|except(?: for)?|other than|apart from)\s+(?:the\s+)?(?:{_BRAZIL})\b"
+               # "must be located outside Brazil", "only to applicants outside Brazil"; not "must not be ..."
+               rf"|\b(?:must|need to|required to|only)\s+(?:(?!not\b|never\b)\w+\s+){{0,3}}outside(?: of)?\s+(?:the\s+)?(?:{_BRAZIL})\b"
                rf"|\bnao\s+(?:aceitamos|contratamos|podemos contratar)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL})\b"
                rf"|\b(?:{_BRAZIL})\b[^.;\n]{{0,30}}\b(?:not eligible|excluded|not supported)")
 # Text that opens a role to someone in Brazil, checked on folded text.

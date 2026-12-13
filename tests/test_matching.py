@@ -235,6 +235,17 @@ def test_eligibility_needs_an_affirmative_hiring_scope():
               "Open to candidates in Brazil.", "Must be based in Mexico or Brazil"]:
         e = eligibility(t, "Data Engineer", home=home)
         assert e["status"] == "eligible" and "Brazil" in e["signals"], (t, e)
+    # "based in Brazil" must describe the applicant, not clients, offices or teams
+    for t in ["Our clients are based in Brazil. Fully remote role.", "Our engineering team is located in Brazil.",
+              "We have offices across LATAM.", "A Brazil-based fintech is hiring."]:
+        assert eligibility(t, "Data Engineer", home=home)["status"] == "uncertain", t
+    # "outside Brazil" excludes only as a requirement on the applicant
+    for t in ["Based in Brazil, you will collaborate with teams outside Brazil.",
+              "We are hiring in Brazil and do not require candidates to live outside Brazil.",
+              "Candidates must not be located outside Brazil."]:
+        assert eligibility(t, "Data Engineer", home=home)["status"] == "eligible", t
+    for t in ["Candidates must be located outside Brazil.", "Open only to applicants outside of Brazil."]:
+        assert eligibility(t, "Data Engineer", home=home)["status"] == "excluded", t
     # naming Brazil elsewhere in the sentence does not lift a US restriction
     t = "Must reside in the US to support clients in Brazil."
     assert work_auth_blocker(t, home) and eligibility(t, "x", home=home)["status"] == "excluded"
