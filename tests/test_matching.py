@@ -353,9 +353,14 @@ def test_alternatives_are_one_requirement():
                             (["ClickHouse"], "Requirements:\n- Snowflake or ClickHouse")]:
         bd = score_job(posting, "x", fp(location="Brazil", skills=skills))[2]
         assert bd["missing_required"] == [] and bd["points"]["required"] == 15, (posting, bd)
-    # profile skills alone are not requirements
+    # a requirement only the profile names still counts, and is met
+    bd = score_job("Requirements:\n- Experience with Prefect", "x", fp(location="Brazil", skills=["Prefect"]))[2]
+    assert bd["required_skills"] == ["prefect"] and bd["points"]["required"] == 15, bd
     bd = score_job("Requirements:\n- Python\n- ClickHouse", "x", fp(skills=["ClickHouse"]))[2]
-    assert bd["missing_required"] == ["python"] and bd["points"]["required"] == 0, bd
+    assert bd["missing_required"] == ["python"] and bd["points"]["required"] == 8, bd
+    # profile names holding a known skill are that skill
+    bd = score_job("Requirements:\n- Airflow\n- SQL", "x", fp(skills=["Apache Airflow", "SQL Server"]))[2]
+    assert bd["required_skills"] == ["sql", "airflow"] and bd["points"]["required"] == 15, bd
     # none of the alternatives: each is reported missing; a plain list still needs every item
     bd = score_job("Requirements:\n- Airflow or Prefect\n- Python, SQL and Kafka", "x", f)[2]
     assert bd["missing_required"] == ["sql", "airflow", "kafka"], bd

@@ -592,7 +592,7 @@ def skill_groups(text: str, extra=()) -> list:
     "Airflow or Dagster", "Airflow/Dagster", "Airflow ou Dagster", "Python, Scala or Java" and the
     examples after "e.g." or "such as" are one group each; every other skill is a group of its own.
     extra: more folded terms (the candidate's own skills) that can be an alternative in a group
-    ("Airflow or Prefect"); a group of only extra terms is dropped.
+    ("Airflow or Prefect") or a requirement of their own.
     """
     vocab = {**{t: [t] for t in extra if t.strip()}, **_SKILLS}
     found = sorted((m.start(), -m.end(), name not in _SKILLS, name) for name, forms in vocab.items() for f in forms
@@ -620,7 +620,7 @@ def skill_groups(text: str, extra=()) -> list:
     unique = []
     for g in groups:
         g = list(dict.fromkeys(g))
-        if g not in unique and any(n in _SKILLS for n in g):
+        if g not in unique:
             unique.append(g)
     return unique
 
@@ -697,12 +697,15 @@ def score_job(job_text: str, job_title: str, fp: dict, location: str = "", sourc
     # --- Requirements covered (0-15 required, 0-5 nice to have) ---
     have = fold(" ".join(fp["skills"] + fp["desc_techs"] + fp["domains"]))
     parts = split_requirements(job_text)
-    required = skills_in(parts["required"])
-    nice = [s for s in skills_in(parts["nice"]) if s not in required]
-    own = [fold(t) for t in fp["skills"] + fp["desc_techs"]]
+    # Profile skills the dictionary does not know ("Prefect") are requirements too; ones holding a
+    # known skill ("Apache Airflow", "SQL Server") are that skill. Two letters are too vague ("Go").
+    known = [f for forms in _SKILLS.values() for f in forms]
+    own = [t for t in map(fold, fp["skills"]) if len(t) > 2 and not any(has_term(f, t) for f in known)]
     req_groups = skill_groups(parts["required"], own)
-    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"], own))
-                   if any(n in _SKILLS for n in g)]
+    required = list(dict.fromkeys(skills_in(parts["required"]) + [n for g in req_groups for n in g]))
+    nice_groups = [g for g in ([n for n in g if n not in required] for g in skill_groups(parts["nice"], own)) if g]
+    nice = list(dict.fromkeys([s for s in skills_in(parts["nice"]) if s not in required]
+                              + [n for g in nice_groups for n in g]))
 
     def met(group):  # "Airflow or Dagster" is met by either
         return any(has_term(f, have) for n in group for f in _SKILLS.get(n, [n]))
