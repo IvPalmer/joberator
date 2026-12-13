@@ -95,6 +95,28 @@ def test_match_jobs_reports_dead_boards():
     assert "## 1. Data Engineer" in out and "**Board errors:** linkedin" in out, out
 
 
+def test_employer_boards_report_failures():
+    import employer_sources
+
+    def fetch(site, board):
+        if site == "lever":
+            raise OSError("HTTP Error 404: Not Found")
+        return json.dumps({"jobs": [{"title": "Senior Data Engineer", "company_name": "Acme",
+                                     "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+                                     "location": {"name": "Remote"}, "content": "&lt;p&gt;Python&lt;/p&gt;"}]})
+
+    real, employer_sources.fetch = employer_sources.fetch, fetch
+    try:
+        out = server.match_jobs("data engineer", sites="greenhouse,lever")
+        assert "gitlab (greenhouse) 1" in out, out  # the shipped example list
+        assert "toptal (lever) failed: OSError" in out and "skipped" not in out, out
+        assert "**Source:** greenhouse" in out
+        out = server.search_jobs("data engineer", sites="greenhouse")
+        assert "boards.greenhouse.io/acme/jobs/1" in out, out
+    finally:
+        employer_sources.fetch = real
+
+
 if __name__ == "__main__":
     server.scrape_jobs, brazil_scrapers.search_gupy = linkedin, gupy
     for name, fn in list(globals().items()):
