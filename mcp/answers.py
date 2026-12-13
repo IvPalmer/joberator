@@ -125,9 +125,13 @@ def save_bank(bank: dict, path: str = None):
 
 
 def question_key(question: str, options=None) -> str:
-    """The exact-question cache key: the normalised question, plus its option set when it has one."""
-    q = fold(re.sub(r"[*✱]", " ", question or ""))
-    return f"{q} || {' | '.join(sorted(fold(o) for o in options))}" if options else q
+    """Keep punctuation and comparisons; v2 invalidates old, potentially ambiguous keys."""
+    def normalise(text):
+        return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
+
+    q = normalise(re.sub(r"[*✱]", " ", question or ""))
+    return "v2:" + json.dumps([q, sorted(normalise(o) for o in options) if options else None],
+                              ensure_ascii=False)
 
 
 def set_answer(bank: dict, value, key: str = None, question: str = None, options=None) -> dict:
@@ -237,9 +241,9 @@ def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str
     "default:decline"). answer for a decline is the marker DECLINE_MARK, picked among the options later.
     """
     cache = bank.get("questions", {})
-    for k in ([question_key(question, options)] if options else []) + [question_key(question)]:
-        if cache.get(k) not in (None, ""):  # the human's own answer to this exact question comes first
-            return cache[k], "bank:question"
+    k = question_key(question, options)
+    if cache.get(k) not in (None, ""):  # the human's own answer to this exact question comes first
+        return cache[k], "bank:question"
     key, detail = classify(question)
     answers = bank.get("answers", {})
     if key is None:
@@ -272,50 +276,23 @@ def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str
 
 DECLINE_MARK = "__decline__"
 
-_RANGE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|to|a|–)\s*(\d+(?:\.\d+)?)")
-
-
-def _range_contains(option: str, n: float):
-    o = unicodedata.normalize("NFKD", option.lower()).encode("ascii", "ignore").decode()
-    m = _RANGE.search(o)
-    if m:
-        return float(m.group(1)) <= n <= float(m.group(2))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(\+|or more|and above|plus|ou mais)", o)
-    if m:
-        return n >= float(m.group(1))
-    m = re.search(r"(less than|under|fewer than|menos de|<)\s*(\d+(?:\.\d+)?)", o)
-    if m:
-        return n < float(m.group(2))
-    return None
-
-
-def match_option(answer, options: list):
+def match_option(answer, options: list, synonyms=None):
     """The one option that strictly matches the answer, or None.
 
-    Exact match (accents, case and punctuation ignored) first; then an option that starts with
-    the answer as a word ("Yes" -> "Yes, I am authorized"); then a numeric answer inside a range
-    option ("5" -> "3-5 years"); a decline marker picks the single "decline to self-identify"
-    option. Two candidates, or none, give None: never a guess.
+    Only case and whitespace are ignored. Alternative labels must be explicitly banked for
+    this key and value. A decline marker picks a single decline option. Ambiguity needs input.
     """
-    opts = [o for o in options if fold(o)]
+    opts = [o for o in options if str(o).strip()]
     if answer == DECLINE_MARK:
         hits = [o for o in opts if DECLINE.search(fold(o))]
         return hits[0] if len(hits) == 1 else None
-    candidates = answer if isinstance(answer, list) else [answer]
-    for cand in candidates:
-        a = fold(cand)
-        if not a:
-            continue
-        aliases = {a} | ({"sim"} if a == "yes" else {"nao"} if a == "no" else set())
-        hits = [o for o in opts if fold(o) in aliases]
-        if len(hits) == 1:
-            return hits[0]
-        if re.fullmatch(r"\d+(\.\d+)?", a):  # a number only falls inside a range option
-            hits = [o for o in opts if _range_contains(o, float(a))]
-            if len(hits) == 1:
-                return hits[0]
-            continue
-        hits = [o for o in opts if any(re.match(re.escape(x) + r"\b", fold(o)) for x in aliases)]
-        if len(hits) == 1:
-            return hits[0]
-    return None
+    normalise = lambda text: " ".join(str(text).split()).casefold()  # noqa: E731
+    a = normalise(answer)
+    if not a:
+        return None
+    aliases = {a}
+    for value, labels in (synonyms or {}).items():
+        if normalise(value) == a and isinstance(labels, list):
+            aliases.update(normalise(label) for label in labels)
+    hits = [o for o in opts if normalise(o) in aliases]
+    return hits[0] if len(hits) == 1 else None

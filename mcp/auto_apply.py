@@ -364,7 +364,7 @@ EXTRACT_JS = r"""
       if (!groups[key]) { groups[key] = {type, label: titleIn(c), required: false, options: [], name: el.name};
         fields.push(groups[key]); }
       const g = groups[key];
-      g.options.push({label: optLabel, id: id(el)});
+      g.options.push({label: optLabel, id: id(el), value: el.value});
       g.required = g.required || req(el, g.label + ' ' + optLabel);
       continue;
     }
@@ -376,7 +376,10 @@ EXTRACT_JS = r"""
     const f = {type: role === 'combobox' ? 'combobox' : (el.tagName === 'SELECT' ? 'select' : type),
                label: labelOf(el), id: id(el), name: el.name || el.id || '', required: false};
     f.required = req(el, f.label);
-    if (el.tagName === 'SELECT') f.options = [...el.options].filter(o => o.value !== '' && text(o)).map(o => text(o));
+    if (el.tagName === 'SELECT') {
+      f.options = [...el.options].filter(o => o.value !== '' && text(o)).map(o => text(o));
+      f.option_items = [...el.options].map(o => ({id: id(o), label: text(o), value: o.value}));
+    }
     fields.push(f);
   }
   for (const c of root.querySelectorAll('.ashby-application-form-field-entry, [class*="field-entry"], fieldset, .application-question')) {
@@ -448,7 +451,7 @@ def _open_form(page, url: str, ats: str):
     return found
 
 
-def _fill_combobox(page, selector: str, answer):
+def _fill_combobox(page, selector: str, answer, synonyms=None, field=None):
     """A react-select style combobox: open it from the keyboard and click the visible option whose
     text is exactly the matched one (never a substring match)."""
     box = page.locator(selector)
@@ -460,13 +463,15 @@ def _fill_combobox(page, selector: str, answer):
     def texts():
         return [t.strip() for t in visible.all_inner_texts()]
     options = texts()
-    opt = bank_mod.match_option(answer, [t for t in options if t])
+    opt = bank_mod.match_option(answer, [t for t in options if t], synonyms)
     if opt is None and len(options) > 15 and answer != bank_mod.DECLINE_MARK:  # a long list: search it
         page.keyboard.type(str(answer)[:40])
         page.wait_for_timeout(800)
         options = texts()
-        opt = bank_mod.match_option(answer, [t for t in options if t])
+        opt = bank_mod.match_option(answer, [t for t in options if t], synonyms)
     if opt is None or options.count(opt) != 1:
+        if field is not None:
+            field["offered_options"] = options
         box.fill("")
         page.keyboard.press("Escape")
         return "needs_input", None
@@ -474,7 +479,7 @@ def _fill_combobox(page, selector: str, answer):
     return "filled", opt
 
 
-def _fill_field(page, f: dict, answer):
+def _fill_field(page, f: dict, answer, synonyms=None):
     """Fill one field; returns (outcome, answer as it should read back)."""
     sel = lambda i: f'[data-jb="{i}"]'  # noqa: E731
     t = f["type"]
@@ -482,7 +487,7 @@ def _fill_field(page, f: dict, answer):
         page.set_input_files(sel(f["id"]), answer)
         return "filled", os.path.basename(answer)
     if t == "select":
-        opt = bank_mod.match_option(answer, f["options"])
+        opt = bank_mod.match_option(answer, f["options"], synonyms)
         if opt is None or f["options"].count(opt) != 1:
             return "needs_input", None
         page.select_option(sel(f["id"]), label=opt)
@@ -490,7 +495,7 @@ def _fill_field(page, f: dict, answer):
     if t in ("radio", "buttons", "checkbox"):
         labels = [o["label"] for o in f["options"]]
         wanted = [a.strip() for a in str(answer).split(",")] if t == "checkbox" else [answer]
-        picks = [bank_mod.match_option(w, labels) for w in wanted]
+        picks = [bank_mod.match_option(w, labels, synonyms) for w in wanted]
         if not picks or any(p is None or labels.count(p) != 1 for p in picks):
             return "needs_input", None
         if t == "checkbox":  # set every box explicitly: the picked ones on, every other one off
@@ -500,14 +505,14 @@ def _fill_field(page, f: dict, answer):
             page.click(sel(next(o["id"] for o in f["options"] if o["label"] == picks[0])), force=True)
         return "filled", ", ".join(o["label"] for o in f["options"] if o["label"] in picks)
     if t == "checkbox_single":
-        yes = bank_mod.fold(answer) in ("yes", "sim", "true", "i agree", "agree")
-        no = bank_mod.fold(answer) in ("no", "nao", "false")
+        yes = bank_mod.match_option(answer, [f["options"][0]["label"]], synonyms) is not None
+        no = " ".join(str(answer).split()).casefold() in ("no", "não", "nao", "false")
         if not (yes or no):
             return "needs_input", None
         page.set_checked(sel(f["options"][0]["id"]), yes, force=True)
         return "filled", "checked" if yes else ""
     if t == "combobox":
-        return _fill_combobox(page, sel(f["id"]), answer)
+        return _fill_combobox(page, sel(f["id"]), answer, synonyms, f)
     if answer == bank_mod.DECLINE_MARK:  # a free-text self-identification field: leave it empty
         return "needs_input", None
     page.fill(sel(f["id"]), str(answer))
@@ -545,8 +550,8 @@ def _read_value(page, f: dict, expect=None) -> str:
             page.wait_for_timeout(500)
         return ""
     if t == "select":
-        return page.eval_on_selector(sel(f["id"]), "el => el.selectedIndex >= 0 && el.value !== '' ? "
-                                                   "el.options[el.selectedIndex].text.trim() : ''")
+        return page.eval_on_selector(sel(f["id"]), "el => [...el.selectedOptions].filter(o => o.value !== '')"
+                                                   ".map(o => o.text.trim()).join(', ')")
     if t in ("radio", "checkbox", "checkbox_single"):
         on = [o["label"] for o in f["options"] if page.is_checked(sel(o["id"]))]
         return ("checked" if on else "") if t == "checkbox_single" else ", ".join(on)
@@ -607,19 +612,29 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         # let change/blur handlers run before looking again
         page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
         page.wait_for_timeout(300)
-    if any(_fid(f) not in seen for f in page.evaluate(EXTRACT_JS)):
+    current = {_fid(f): f for f in page.evaluate(EXTRACT_JS)}
+    if any(fid not in seen for fid in current):
         log.append({"question": "(form)", "type": "form", "required": True, "answer": None,
                     "source": "the form keeps adding questions", "outcome": "needs_input"})
     # once everything settled, every field must still hold what was verified (change handlers)
     for e in log:
         f = e.pop("_f", None)
         expected = e.pop("_value", None)
-        if f is None or e["outcome"] == "needs_input":
+        if f is None:
             continue
+        # An uploaded file can be replaced by a file chip; _read_value handles that case.
+        fresh = current.get(_fid(f), f if f["type"] == "file" else None)
+        changed = fresh is None or any(f.get(k) != fresh.get(k) for k in
+                                      ("type", "label", "required", "options", "option_items"))
         try:
-            now = _read_value(page, f, expected if f["type"] == "file" else None)
+            now = _read_value(page, fresh, expected if f["type"] == "file" else None) if fresh else None
         except Exception:  # noqa: BLE001
             now = None
+        if f["type"] != "file":
+            e["answer"] = now
+        if changed:
+            e["outcome"] = "needs_input"
+            e["source"] += f"; field/options changed after filling; current options: {(fresh or {}).get('options', [])}"
         if now is None or not _same(now, expected or "", f["type"]):
             e["outcome"] = "needs_input"
             e["source"] = f"{e['source']}; changed to '{(now or '')[:60]}' after the form settled"
@@ -662,11 +677,14 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
     intended = None
     if answer is not None:
         try:
-            outcome, intended = _fill_field(page, f, answer)
+            synonyms = bank.get("option_synonyms", {}).get(source.removeprefix("bank:"), {}) \
+                if source.startswith("bank:") and source != "bank:question" else {}
+            outcome, intended = _fill_field(page, f, answer, synonyms)
         except Exception as e:  # noqa: BLE001 - a field we could not operate goes to the human
             outcome, source = "needs_input", f"{source}; could not fill: {str(e).splitlines()[0][:120]}"
         if outcome == "needs_input" and source == entry["source"] and answer != bank_mod.DECLINE_MARK:
-            source = f"{source}; no offered option matches '{answer}'"
+            offered = f.get("offered_options", f.get("options", []))
+            source = f"{source}; no offered option matches '{answer}'; offered options: {offered}"
         entry["source"] = source
     try:
         value = _read_value(page, f, intended if f["type"] == "file" else None)
@@ -696,7 +714,7 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
     elif value is None:
         entry["outcome"] = "needs_input"
     else:
-        entry["outcome"] = "needs_input" if entry["required"] else "skipped"
+        entry["outcome"] = "needs_input" if entry["required"] or (answer is not None and answer != bank_mod.DECLINE_MARK) else "skipped"
     entry["answer"] = value
     entry["_f"], entry["_value"] = f, value
     if f["type"] == "file" and value and answer:

@@ -152,13 +152,158 @@ def test_bank_roundtrip_is_private():
     assert oct(os.stat(path).st_mode)[-3:] == "600"
 
 
+def test_cache_preserves_comparisons_and_option_meaning():
+    for left, right in (("> 5 years", "< 5 years"), ("≤ 5 years", "≥ 5 years"),
+                        ("5+ years", "5 years"), ("50%", "50"), ("$50", "50"),
+                        ("3-5 years", "3/5 years"), ("at least 5", "less than 5"),
+                        ("more than 5", "no more than 5")):
+        b = {"answers": {}, "questions": {}}
+        A.set_answer(b, "Yes", question=left)
+        assert A.resolve(right, b)[0] is None, (left, right)
+        A.set_answer(b, left, question="Choose a threshold", options=[left, "Other"])
+        assert A.resolve("Choose a threshold", b, options=[right, "Other"])[0] is None
+    # Delimiters in labels cannot impersonate another option set.
+    assert A.question_key("Q", ["a | b", "c"]) != A.question_key("Q", ["a", "b | c"])
+    # Old punctuation-losing cache entries cannot authorize a new answer.
+    assert A.resolve("< 5 years", {"questions": {"5 years": "Yes"}})[0] is None
+
+
+def test_qualified_options_need_explicit_per_key_synonyms_or_human_pick():
+    q = "Are you legally authorized to work in Brazil?"
+    qualified = "Yes, I am a US citizen or permanent resident"
+    options = [qualified, "No"]
+    assert A.match_option("Yes", options) is None
+    assert A.match_option("Yes", ["Yes!", "No"]) is None
+    assert A.match_option("  YES ", [" yes  ", "No"]) == " yes  "
+    assert A.match_option("5", ["> 5", "< 5"]) is None
+    b = bank()
+
+    class Page:
+        value = ""
+
+        def select_option(self, selector, label=None, **kwargs):
+            self.value = label or ""
+
+        def eval_on_selector(self, selector, script):
+            return self.value
+
+    f = {"type": "select", "label": q, "required": False, "id": "auth", "options": options}
+    e = AA._process_field(Page(), f, b, "", "")
+    assert e["outcome"] == "needs_input" and qualified in e["source"], e
+    single = {"type": "checkbox_single", "options": [{"id": "claim", "label": qualified}]}
+
+    class CheckboxPage:
+        checked = False
+
+        def set_checked(self, selector, value, **kwargs):
+            self.checked = value
+
+    checkbox = CheckboxPage()
+    assert AA._fill_field(checkbox, single, "Yes")[0] == "needs_input"
+    assert not checkbox.checked
+    assert AA._fill_field(checkbox, single, qualified) == ("filled", "checked")
+    A.set_answer(b, qualified, question=q, options=options)
+    assert A.resolve(q, b, "select", options=list(reversed(options))) == (qualified, "bank:question")
+    e = AA._process_field(Page(), f, b, "", "")
+    assert e["outcome"] == "filled" and e["answer"] == qualified, e
+    assert A.resolve(q, b, "select", options=[qualified + " (verified)", "No"]) == ("Yes", "bank:work_authorization.brazil.authorized")
+    # A question-only answer does not authorize a newly qualified option set.
+    A.set_answer(b, qualified, question=q)
+    assert A.resolve(q, b, "select", options=[qualified + " (verified)", "No"])[0] == "Yes"
+
+
+def test_option_synonyms_are_explicit_and_scoped_to_the_banked_key():
+    b = bank()
+    b["option_synonyms"] = {"contractor_ok": {"Yes": ["Sim"]}}
+    f = {"type": "radio", "label": "Are you open to working as an independent contractor?",
+         "required": True, "options": [{"id": "a", "label": "Sim"}, {"id": "b", "label": "Não"}]}
+
+    class Page:
+        checked = ""
+
+        def click(self, selector, **kwargs):
+            self.checked = selector
+
+        def is_checked(self, selector):
+            return selector == self.checked
+
+    e = AA._process_field(Page(), f, b, "", "")
+    assert e["outcome"] == "filled" and e["answer"] == "Sim", e
+    f["label"] = "Are you open to working remotely?"
+    e = AA._process_field(Page(), f, b, "", "")
+    assert e["outcome"] == "needs_input" and "Sim" in e["source"], e
+
+
+def test_final_readback_checks_current_group_options_and_selections():
+    # A later field's change handler mutates an already-filled languages group.
+    for group_type, change in ((group_type, change) for group_type in ("checkbox", "radio", "buttons")
+                               for change in ("add_checked", "add_unchecked", "relabel", "replace_id", "selection", "remove")):
+        class Page:
+            def __init__(self):
+                self.group = {"type": group_type, "label": "What languages do you speak?",
+                              "required": False, "options": [{"id": "en", "label": "English"},
+                                                            {"id": "es", "label": "Spanish"}]}
+                self.checked = {"en": False, "es": False}
+                self.email = ""
+
+            def evaluate(self, script):
+                if script == AA.EXTRACT_JS:
+                    return json.loads(json.dumps([self.group, {"type": "text", "label": "Email",
+                                                              "id": "email", "required": True}]))
+
+            def set_checked(self, selector, value, **kwargs):
+                self.checked[selector.split('"')[1]] = value
+
+            def is_checked(self, selector):
+                return self.checked[selector.split('"')[1]]
+
+            def click(self, selector, **kwargs):
+                self.set_checked(selector, True)
+
+            def eval_on_selector(self, selector, script):
+                assert script == AA.BUTTON_ON_JS
+                return self.is_checked(selector)
+
+            def fill(self, selector, value):
+                self.email = value
+                if change.startswith("add_"):
+                    self.group["options"].append({"id": "pt", "label": "Portuguese"})
+                    self.checked["pt"] = change == "add_checked"
+                elif change == "relabel":
+                    self.group["options"][0]["label"] = "English and Portuguese"
+                elif change == "replace_id":
+                    self.group["options"][1]["id"] = "es-new"
+                    self.checked["es-new"] = False
+                elif change == "selection":
+                    self.checked["es"] = True
+                else:
+                    self.group["options"].pop()
+
+            def input_value(self, selector):
+                return self.email
+
+            def wait_for_timeout(self, ms):
+                pass
+
+        b = bank()
+        b["answers"]["languages"] = ["English"]
+        fields = AA.fill_page(Page(), b, "", "")
+        group = fields[0]
+        assert group["outcome"] == "needs_input", (change, fields)
+        if change == "add_checked":
+            assert "Portuguese" in group["answer"] and "Portuguese" in group["source"], group
+
+
 def test_strict_option_matching():
     assert A.match_option("Yes", ["Yes", "No"]) == "Yes"
-    assert A.match_option("Yes", ["Yes, I am authorized", "No, I am not"]) == "Yes, I am authorized"
-    assert A.match_option("Yes", ["Sim", "Não"]) == "Sim"
+    assert A.match_option("Yes", ["Yes, I am authorized", "No, I am not"]) is None
+    assert A.match_option("Yes", ["Sim", "Não"]) is None
+    assert A.match_option("Yes", ["Sim", "Não"], {"Yes": ["Sim"]}) == "Sim"
     assert A.match_option("No", ["Yes", "No", "Not sure"]) == "No"
-    assert A.match_option("6", ["0-2 years", "3-5 years", "6+ years"]) == "6+ years"
-    assert A.match_option("3", ["Menos de 2 anos", "2 a 4 anos", "5 ou mais"]) == "2 a 4 anos"
+    assert A.match_option("6", ["0-2 years", "3-5 years", "6+ years"]) is None
+    assert A.match_option("3", ["Menos de 2 anos", "2 a 4 anos", "5 ou mais"]) is None
+    assert A.match_option("6", ["0-2 years", "3-5 years", "6+ years"], {"6": ["6+ years"]}) == "6+ years"
+    assert A.match_option("Yes", ["Yes", "Sim"], {"Yes": ["Sim"]}) is None
     assert A.match_option("Brazil", ["Brazil", "Brazil (other)"]) == "Brazil"
     # never a guess: no option, or two candidates
     assert A.match_option("Fluent", ["Basic", "Intermediate", "Advanced"]) is None
@@ -312,9 +457,38 @@ def browser_tests(settings, base):
     def status(conn, j):
         return conn.execute("SELECT status FROM jobs WHERE id = ?", (j,)).fetchone()[0]
 
+    # Changing any part of an existing option set must block auto-submit, even if unselected.
+    dynamic_bank = bank()
+    dynamic_bank["answers"]["languages"] = ["English"]
+    for change in ("add_checked", "add_unchecked", "relabel", "replace_id", "selection", "remove"):
+        conn = new_db()
+        j = job(conn, "gh-options-handler", f"{base}/gh-options-handler.html?mode={change}")
+        r = AA.fill_job(conn, j, "auto", settings, dynamic_bank)
+        assert r["status"] == "needs_input", (change, r)
+        group = by_q(r)["What languages do you speak?"]
+        assert group["outcome"] == "needs_input", (change, group)
+        if change == "add_checked":
+            assert "Portuguese" in group["answer"] and "Portuguese" in group["source"], group
+        assert not conn.execute("SELECT 1 FROM application_attempts WHERE job_id = ? AND result = 'outcome_unknown'", (j,)).fetchone()
+
+    conn = new_db()
+    qualified_bank = bank()
+    j = job(conn, "gh-qualified-option")
+    r = AA.fill_job(conn, j, "auto", settings, qualified_bank)
+    qualified = "Yes, I am a US citizen or permanent resident"
+    assert r["status"] == "needs_input" and qualified in r["reason"], r
+    A.set_answer(qualified_bank, qualified, question="Are you legally authorized to work in Brazil?",
+                 options=[qualified, "No"])
+    r = AA.fill_job(conn, j, "review", settings, qualified_bank)
+    assert r["status"] == "ready_to_submit" and r["fields"][0]["answer"] == qualified, r
+
     # Greenhouse, review mode: consent checkbox is required and not banked -> needs_input
     conn = new_db()
     b = bank()
+    # These fixture labels are explicitly verified, rather than inferred numeric ranges.
+    b["option_synonyms"] = {"years_by_technology.python": {"6": ["6+ years"]},
+                            "years_by_technology.dbt": {"3": ["2 a 4 anos"]},
+                            "privacy_consent": {"Yes": ["I consent to the processing of my personal data for this application *"]}}
     gh = job(conn, "greenhouse")
     r = AA.fill_job(conn, gh, "review", settings, b)
     assert r["status"] == "needs_input" and "consent" in r["reason"], r
