@@ -221,6 +221,25 @@ def test_eligibility_from_brazil():
     assert "blocked" not in bd and bd["eligibility"]["status"] == "eligible"
 
 
+def test_eligibility_needs_an_affirmative_hiring_scope():
+    home = "São Paulo, Brazil"
+    for t in ["This role is not open to candidates in Brazil.", "We cannot hire in Brazil at this time.",
+              "Remote across LATAM, excluding Brazil.", "Open to all of South America except Brazil.",
+              "Não aceitamos candidatos do Brasil para esta vaga."]:
+        e = eligibility(t, "Data Engineer", home=home)
+        assert e["status"] == "excluded" and e["evidence"] in t, (t, e)
+    for t in ["Our customers are in Brazil and Mexico.", "We recently opened an office in São Paulo, Brazil.",
+              "You will support our LATAM clients."]:
+        assert eligibility(t, "Data Engineer", home=home)["status"] == "uncertain", t
+    for t in ["We are hiring in Brazil.", "Brasil-based candidates welcome.", "Remote from Brazil or Argentina.",
+              "Open to candidates in Brazil.", "Must be based in Mexico or Brazil"]:
+        e = eligibility(t, "Data Engineer", home=home)
+        assert e["status"] == "eligible" and "Brazil" in e["signals"], (t, e)
+    # naming Brazil elsewhere in the sentence does not lift a US restriction
+    t = "Must reside in the US to support clients in Brazil."
+    assert work_auth_blocker(t, home) and eligibility(t, "x", home=home)["status"] == "excluded"
+
+
 def test_merge_keeps_what_copies_prove_about_eligibility():
     def job(url, source, score, status):
         return {"title": "Data Engineer", "company": "Acme", "source": source, "url": url, "score": score,

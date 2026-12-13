@@ -166,7 +166,10 @@ _US_ONLY = re.compile(  # name kept from when it only knew the US
     rf"|(?<![\w.]){_REGION}(?i: (?:citizens?(?:hip)? (?:only|(?:is )?required)|residents? only|only))"
 )
 _NOT_REQUIRED = re.compile(r"(?:\bnot|n't|\bno need|\bwithout)\s+(?:(?!must|candidate|applicant)\w+\s+){0,4}$", re.I)
-_OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|worldwide|anywhere(?! in)", re.I)
+# A place listed next to the restricted one ("the US, Canada or LATAM") opens it; checked on the
+# folded text right after the restriction, so "in the US to support clients in Brazil" stays closed.
+_OPEN_ELSEWHERE = re.compile(r"\s*(?:(?:,|/|\bor\b|\band\b)\s*(?:the\s+)?[a-z]+(?:\s[a-z]+)?\s*)*?(?:,|/|\bor\b)\s*"
+                             r"(?:the\s+)?(?:latam|latin america|south america|bra[sz]il|worldwide|anywhere(?! in))")
 _HOME_NAMES = {"uk": "united kingdom", "u.k.": "united kingdom", "u.k": "united kingdom",
                "eu": "europe", "eea": "europe", "european union": "europe"}
 
@@ -192,16 +195,36 @@ def work_auth_blocker(text: str, home: str = "") -> str:
     """
     for sentence in _sentences(text):
         hit = _US_ONLY.search(sentence)
-        if (hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence)
+        if (hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.match(fold(sentence[hit.end():]))
                 and not _is_home(re.search(_REGION, hit.group()).group(), home)):
             return sentence.strip()[:200]
     return ""
 
 
+_BRAZIL = r"bra[sz]il"
+_LATAM = r"latam|latin america|america latina|south america|the americas"
+
+
+def _hiring_in(place: str) -> str:
+    """Text that hires in a place, not text that merely names it ("clients in Brazil")."""
+    return (rf"\b(?:open to|hiring|hire|recruiting|accepting|welcome|eligible|authori[sz]ed to work)"
+            rf"[^.;\n]{{0,40}}?\b(?:in|from)\b[^.;\n]{{0,25}}?\b(?:{place})\b"
+            rf"|\b(?:based|located|residing|reside|living|live|remote|work(?:ing)?)\s+(?:in|from)\b[^.;\n]{{0,25}}?\b(?:{place})\b"
+            rf"|\b(?:{place})[- ]based\b|\bremote\b\W{{1,3}}(?:{place})\b|\b(?:{place})\W{{1,3}}remote\b"
+            rf"|\b(?:anywhere in|across|throughout|within)\s+(?:the\s+)?(?:{place})\b")
+
+
+# Text that closes the role to Brazil (or all of Latin America), checked on folded text.
+_NOT_BRAZIL = (rf"\bnot\b[^.;\n]{{0,40}}\b(?:open|available|eligible|hiring|accepting|considering)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL}|{_LATAM})\b"
+               rf"|\b(?:cannot|can't|can not|unable to|do not|don't|will not|won't)\s+(?:\w+\s+){{0,2}}"
+               rf"(?:hire|employ|accept|consider|support)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL}|{_LATAM})\b"
+               rf"|\b(?:excluding|except(?: for)?|other than|outside(?: of)?|apart from)\s+(?:the\s+)?(?:{_BRAZIL})\b"
+               rf"|\bnao\s+(?:aceitamos|contratamos|podemos contratar)\b[^.;\n]{{0,40}}\b(?:{_BRAZIL})\b"
+               rf"|\b(?:{_BRAZIL})\b[^.;\n]{{0,30}}\b(?:not eligible|excluded|not supported)")
 # Text that opens a role to someone in Brazil, checked on folded text.
 _OPEN_TO_BRAZIL = [
-    ("Brazil", r"\bbra[sz]il\b"),
-    ("LATAM", r"\blatam\b|latin america|america latina|south america|\bthe americas\b"),
+    ("Brazil", _hiring_in(_BRAZIL)),
+    ("LATAM", _hiring_in(_LATAM)),
     ("worldwide", r"worldwide|work from anywhere|anywhere in the world|\banywhere\b(?! in)|\bglobal(?:ly)? remote"),
     ("Brazil time zone", r"\butc ?-?3\b|\bgmt ?-?3\b|\bbrt\b|brasilia time|horario de brasilia"),
     ("Brazilian contract", r"\bclt\b|\bpj\b|vale[- ](?:refeicao|alimentacao)|todo o brasil"),
@@ -229,7 +252,8 @@ def eligibility(text: str, title: str = "", location: str = "", source: str = ""
     """Whether someone living in Brazil can take the job, with the text that says so.
 
     {"status": "eligible" | "uncertain" | "excluded", "evidence": quoted snippet, "signals": [...]}.
-    A restriction to another country excludes it; Brazil, LATAM, worldwide, a Brazilian time zone or
+    A restriction to another country, or text closing it to Brazil ("not open to", "excluding",
+    "não aceitamos"), excludes it; hiring in Brazil or LATAM (not merely naming them), worldwide, a Brazilian time zone or
     contract, a Brazilian board or a Brazilian location makes it eligible; anything else is uncertain:
     unknown is never eligible.
     """
@@ -238,6 +262,9 @@ def eligibility(text: str, title: str = "", location: str = "", source: str = ""
     blocker = work_auth_blocker(full, home)
     if blocker:
         return {"status": "excluded", "evidence": blocker, "signals": ["restricted to another country"]}
+    closed = _quote(full, _NOT_BRAZIL)
+    if closed:
+        return {"status": "excluded", "evidence": closed, "signals": ["not open to Brazil"]}
     evidence = ""
     if source in ("gupy", "vagas"):
         signals.append("Brazilian board")
