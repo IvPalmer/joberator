@@ -70,13 +70,16 @@ def _fits(a: str, b: str) -> bool:
     return not a or not b or a == b
 
 
+_RANK = {"uncertain": 1, "eligible": 2, "excluded": 3}
+
+
 def merge_duplicates(jobs: list) -> list:
     """Keep the best-scored copy of each posting; the others become its "also_on" links.
 
     jobs: dicts with title, company, location, source, url, score and breakdown. Only copies on
     different boards whose country and city agree (or are unknown) merge: one board listing the same
-    title twice means two vacancies. Jobs without a company are kept as is. A US-only
-    restriction found in any copy stays on the kept one.
+    title twice means two vacancies. Jobs without a company are kept as is. A country
+    restriction found in any copy stays on the kept one, and so does eligibility another copy proves.
     """
     kept, groups = [], {}
     for job in sorted(jobs, key=lambda j: j["score"], reverse=True):
@@ -96,6 +99,10 @@ def merge_duplicates(jobs: list) -> list:
         first["also_on"].append({"source": job["source"], "url": job["url"]})
         if job["breakdown"].get("blocked") and not first["breakdown"].get("blocked"):
             first["breakdown"]["blocked"] = job["breakdown"]["blocked"]
+        # the copy that says most about who can apply: excluded, then eligible, then uncertain
+        mine, theirs = (j["breakdown"].get("eligibility", {}) for j in (first, job))
+        if _RANK.get(theirs.get("status"), 0) > _RANK.get(mine.get("status"), 0):
+            first["breakdown"]["eligibility"] = theirs
     return kept
 
 
@@ -144,26 +151,117 @@ def below_min_salary(job, min_salary: int) -> bool:
     return bool(min_salary) and pay is not None and pay < min_salary
 
 
-# "US" stays case-sensitive: "join us only" is not a requirement.
+# Places a posting can be limited to. "US", "UK" and "EU" stay case-sensitive:
+# "join us only" is not a requirement and "eu" is Portuguese for "I".
 _US = r"(?:(?i:united states)|U\.S\.A?\.?|USA?)(?!\w)"
-_US_ONLY = re.compile(
-    rf"(?i:authori[sz]ed to work in (?:the )?){_US}"
-    rf"|(?i:must (?:reside|live|be (?:based|located)) in (?:the )?){_US}"
-    rf"|(?i:must be (?:an? )?){_US}(?i: citizens?)"
-    rf"|{_US}(?i: (?:citizens?(?:hip)? (?:only|(?:is )?required)|residents? only|only))"
+_REGION = (rf"(?:{_US}|U\.?K\.?(?!\w)|EU(?!\w)|EEA(?!\w)|(?i:united kingdom|canada|europe(?:an union)?|germany"
+           r"|spain|portugal|france|the netherlands|poland|ireland|india|australia|mexico|argentina|colombia"
+           r"|chile|philippines)(?!\w))")
+_US_ONLY = re.compile(  # name kept from when it only knew the US
+    rf"(?i:(?:authori[sz]ed|eligible) to work in (?:the )?){_REGION}"
+    rf"|(?i:must (?:reside|live|be (?:based|located)|work from) in (?:the )?){_REGION}"
+    rf"|(?i:must be (?:an? )?){_REGION}(?i: citizens?)"
+    rf"|(?i:anywhere in (?:the )?){_REGION}"
+    rf"|(?i:only (?:open to |accepting )?(?:candidates|applicants|residents) (?:based |located )?in (?:the )?){_REGION}"
+    rf"|(?<![\w.]){_REGION}(?i: (?:citizens?(?:hip)? (?:only|(?:is )?required)|residents? only|only))"
 )
 _NOT_REQUIRED = re.compile(r"(?:\bnot|n't|\bno need|\bwithout)\s+(?:(?!must|candidate|applicant)\w+\s+){0,4}$", re.I)
-_OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|worldwide|anywhere", re.I)
+_OPEN_ELSEWHERE = re.compile(r"latam|latin america|south america|bra[sz]il|worldwide|anywhere(?! in)", re.I)
+_HOME_NAMES = {"uk": "united kingdom", "u.k.": "united kingdom", "u.k": "united kingdom",
+               "eu": "europe", "eea": "europe", "european union": "europe"}
 
 
-def work_auth_blocker(text: str) -> str:
-    """The sentence that limits a job to people in the US, or ""."""
+def _sentences(text: str) -> list:
     # "U.S." ends a sentence only before a capital letter
-    for sentence in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+|(?<=U\.S\.)\s+(?=[A-Z])(?!(?i:citizen|resident|only))|\n", text):
+    return re.split(r"(?<=[.!?])(?<!U\.S\.)\s+|(?<=U\.S\.)\s+(?=[A-Z])(?!(?i:citizen|resident|only))|\n", text)
+
+
+def _is_home(region: str, home: str) -> bool:
+    """Whether the restricted region is where the candidate lives."""
+    home = fold(home)
+    if re.fullmatch(_US, region.strip()):
+        return re.search(r"united states|\busa?\b", home) is not None
+    name = fold(region).removeprefix("the ")
+    return bool(home) and _HOME_NAMES.get(name, name) in home
+
+
+def work_auth_blocker(text: str, home: str = "") -> str:
+    """The sentence that limits a job to people in one country or region, or "".
+
+    home: the candidate's location; a restriction to where they live is not a blocker.
+    """
+    for sentence in _sentences(text):
         hit = _US_ONLY.search(sentence)
-        if hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence):
+        if (hit and not _NOT_REQUIRED.search(sentence[:hit.start()]) and not _OPEN_ELSEWHERE.search(sentence)
+                and not _is_home(re.search(_REGION, hit.group()).group(), home)):
             return sentence.strip()[:200]
     return ""
+
+
+# Text that opens a role to someone in Brazil, checked on folded text.
+_OPEN_TO_BRAZIL = [
+    ("Brazil", r"\bbra[sz]il\b"),
+    ("LATAM", r"\blatam\b|latin america|america latina|south america|\bthe americas\b"),
+    ("worldwide", r"worldwide|work from anywhere|anywhere in the world|\banywhere\b(?! in)|\bglobal(?:ly)? remote"),
+    ("Brazil time zone", r"\butc ?-?3\b|\bgmt ?-?3\b|\bbrt\b|brasilia time|horario de brasilia"),
+    ("Brazilian contract", r"\bclt\b|\bpj\b|vale[- ](?:refeicao|alimentacao)|todo o brasil"),
+]
+# Text that neither opens nor closes it, shown as context.
+_CONTEXT = [
+    ("US hours overlap", r"\b(?:est|edt|pst|pdt|cst|et|pt)\b[^.\n]{0,30}(?:time ?zone|hours)"
+                         r"|(?:us|north america[n]?) (?:time ?zones?|business hours|hours)"),
+    ("contractor/EOR", r"independent contractor|\bcontractor\b|\beor\b|employer of record|\bdeel\b|\bremote\.com\b|\boyster\b"),
+    ("English required", r"(?:fluent|advanced|proficient|professional)[^.\n]{0,15}english|english[^.\n]{0,15}(?:fluen|advanced|proficien)"
+                         r"|ingles (?:avancado|fluente)"),
+]
+_PORTUGUESE = re.compile(r"\b(?:voce|experiencia|conhecimento|vaga|empresa|requisitos|beneficios)\b")
+
+
+def _quote(text: str, pattern: str) -> str:
+    """The first sentence of text (folded for matching) that matches, as written, or ""."""
+    for sentence in _sentences(text):
+        if re.search(pattern, fold(sentence)):
+            return sentence.strip()[:200]
+    return ""
+
+
+def eligibility(text: str, title: str = "", location: str = "", source: str = "", home: str = "") -> dict:
+    """Whether someone living in Brazil can take the job, with the text that says so.
+
+    {"status": "eligible" | "uncertain" | "excluded", "evidence": quoted snippet, "signals": [...]}.
+    A restriction to another country excludes it; Brazil, LATAM, worldwide, a Brazilian time zone or
+    contract, a Brazilian board or a Brazilian location makes it eligible; anything else is uncertain:
+    unknown is never eligible.
+    """
+    full = f"{title}\n{text}"
+    signals = []
+    blocker = work_auth_blocker(full, home)
+    if blocker:
+        return {"status": "excluded", "evidence": blocker, "signals": ["restricted to another country"]}
+    evidence = ""
+    if source in ("gupy", "vagas"):
+        signals.append("Brazilian board")
+        evidence = f"listed on {source}"
+    if re.search(r"\bbra[sz]il\b", fold(location)):
+        signals.append("Brazil location")
+        evidence = evidence or f"location: {location}"
+    for label, pattern in _OPEN_TO_BRAZIL:
+        quote = _quote(full, pattern)
+        if quote:
+            signals.append(label)
+            evidence = evidence or quote
+    if not evidence and len(_PORTUGUESE.findall(fold(text))) >= 3 and "portugal" not in fold(full + location):
+        signals.append("posting in Portuguese")
+        evidence = "posting in Portuguese"
+    status = "eligible" if evidence else "uncertain"
+    for label, pattern in _CONTEXT:
+        quote = _quote(full, pattern)
+        if quote:
+            signals.append(label)
+            evidence = evidence or quote
+    if not evidence and location:
+        evidence = f"location: {location}"
+    return {"status": status, "evidence": evidence or "no location requirement found", "signals": signals}
 
 
 _MONTHS = {m: i for i, m in enumerate(
@@ -361,8 +459,91 @@ def generate_search_queries(fp: dict) -> list:
     return queries[:5]
 
 
-def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
-    """Score a job against the profile fingerprint. Returns (score, pct, breakdown)."""
+# Bump when a change moves scores, so stored scores from another version are not compared as equals.
+SCORE_VERSION = 2
+
+# Section headings, folded, in English and Portuguese.
+_REQUIRED_HEAD = (r"requirements?|requisitos?(?: (?:e qualificacoes|obrigatorios|tecnicos))?|pre-?requisitos"
+                  r"|(?:minimum |basic |required )?qualifications|required(?: skills)?|must[- ]haves?"
+                  r"|what you(?:'ll| will)? need|what we(?:'re| are) looking for|what you bring|who you are"
+                  r"|you have|you should have|o que (?:buscamos|esperamos(?: de voce)?)|qualificacoes")
+_NICE_HEAD = (r"nice[- ]to[- ]haves?|bonus(?: points)?|preferred(?: qualifications| skills)?|diferenciais"
+              r"|(?:requisitos )?desejaveis?|plus|(?:it'?s )?a plus|good to have|extra points|pontos extras"
+              r"|(?:sera|seria) um diferencial")
+_OTHER_HEAD = (r"responsibilities|responsabilidades(?: e atribuicoes)?|atribuicoes|what you(?:'ll| will)? do"
+               r"|about (?:us|the (?:role|job|team|company))|sobre (?:nos|a vaga|a empresa|o time)|benefits"
+               r"|beneficios|perks|what we offer|o que oferecemos|informacoes adicionais|etapas do processo"
+               r"|how to apply|the role|your role|descricao da vaga|job description|compensation")
+# A required-section line that says it is optional.
+_NICE_LINE = re.compile(r"\b(?:is a plus|a plus|nice to have|preferred|preferably|bonus|desejavel|diferencial"
+                        r"|preferencialmente)\b")
+
+
+def _heading(line: str):
+    """(kind, rest of the line) when the line opens a section, else None."""
+    bare = re.sub(r"^[\s#*_>\-•·]+|[\s*_]+$", "", fold(line))
+    for kind, pattern in (("nice", _NICE_HEAD), ("required", _REQUIRED_HEAD), ("other", _OTHER_HEAD)):
+        hit = re.match(rf"(?:{pattern})\s*[*_]*\s*(?::|$)", bare)
+        if hit and len(bare) < 80:
+            return kind, bare[hit.end():].strip()
+    return None
+
+
+def split_requirements(text: str) -> dict:
+    """The required and nice-to-have parts of a posting, folded.
+
+    Sections start at headings like "Requirements", "Requisitos", "Nice to have" or "Diferenciais".
+    A required line that says "is a plus" or "desejável" counts as nice to have. Without any such
+    heading the whole text counts as required, and "sectioned" is False.
+    """
+    parts = {"required": [], "nice": [], "other": []}
+    kind, sectioned = "other", False
+    for line in text.splitlines():
+        head = _heading(line)
+        if head:
+            kind, line = head
+            sectioned = sectioned or kind != "other"
+        parts["nice" if kind == "required" and _NICE_LINE.search(fold(line)) else kind].append(fold(line))
+    if not sectioned:
+        lines = [fold(l) for l in text.splitlines()]
+        parts = {"required": [l for l in lines if not _NICE_LINE.search(l)],
+                 "nice": [l for l in lines if _NICE_LINE.search(l)]}
+    return {"required": "\n".join(parts["required"]), "nice": "\n".join(parts["nice"]), "sectioned": sectioned}
+
+
+# Skills a data posting asks for: the name shown, then the folded ways postings write it.
+# Words that are also plain prose ("go", "R", "excel at") are left out.
+_SKILLS = {
+    "python": ["python"], "sql": ["sql"], "scala": ["scala"], "java": ["java"],
+    "javascript": ["javascript"], "typescript": ["typescript"], "rust": ["rust"],
+    "spark": ["spark", "pyspark"], "airflow": ["airflow"], "dbt": ["dbt"], "kafka": ["kafka"],
+    "flink": ["flink"], "hadoop": ["hadoop"], "hive": ["hive"], "databricks": ["databricks"],
+    "snowflake": ["snowflake"], "bigquery": ["bigquery"], "redshift": ["redshift"],
+    "postgresql": ["postgresql", "postgres"], "mysql": ["mysql"], "mongodb": ["mongodb"],
+    "aws": ["aws", "amazon web services"], "gcp": ["gcp", "google cloud"], "azure": ["azure"],
+    "docker": ["docker"], "kubernetes": ["kubernetes", "k8s"], "terraform": ["terraform"], "git": ["git"],
+    "tableau": ["tableau"], "power bi": ["power bi", "powerbi"], "looker": ["looker"],
+    "metabase": ["metabase"], "qlik": ["qlik"], "pandas": ["pandas"],
+    "fivetran": ["fivetran"], "dagster": ["dagster"], "etl": ["etl", "elt"],
+    "machine learning": ["machine learning", "aprendizado de maquina"],
+    "statistics": ["statistics", "estatistica"], "a/b testing": ["a/b testing", "testes a/b"],
+    "data modeling": ["data modeling", "data modelling", "modelagem de dados"],
+    "data warehouse": ["data warehouse", "data warehousing"], "ci/cd": ["ci/cd"],
+}
+
+
+def skills_in(text: str) -> list:
+    """The known skills a folded text names."""
+    return [name for name, forms in _SKILLS.items() if any(has_term(f, text) for f in forms)]
+
+
+def score_job(job_text: str, job_title: str, fp: dict, location: str = "", source: str = "") -> tuple:
+    """Score a job against the profile fingerprint. Returns (score, pct, breakdown).
+
+    Points: skills 20, techs from experience 15, title 15, seniority 10, domain 10, years 10,
+    depth 5, then required skills covered 15 and nice-to-have covered 5 (max 105). breakdown
+    holds each component's points, what matched, the skills missing and the eligibility.
+    """
     text = job_text.lower()
     title = fold(english_title(job_title))  # accents folded on both sides of each comparison
     breakdown = {}
@@ -425,15 +606,33 @@ def score_job(job_text: str, job_title: str, fp: dict) -> tuple:
     unique_hits = sum(1 for t in all_profile_terms if has_term(t, text))
     depth_score = min(unique_hits, 5)
 
-    total = skill_score + tech_score + title_score + seniority_score + domain_score + exp_score + depth_score
-    max_possible = 85
+    # --- Requirements covered (0-15 required, 0-5 nice to have) ---
+    have = fold(" ".join(fp["skills"] + fp["desc_techs"] + fp["domains"]))
+    parts = split_requirements(job_text)
+    required = skills_in(parts["required"])
+    nice = [s for s in skills_in(parts["nice"]) if s not in required]
+
+    def missing(names):
+        return [n for n in names if not any(has_term(f, have) for f in _SKILLS[n])]
+    breakdown["missing_required"] = missing(required)
+    breakdown["missing_nice"] = missing(nice)
+    breakdown["required_skills"] = required
+    breakdown["requirements_sectioned"] = parts["sectioned"]
+    req_score = round(15 * (len(required) - len(breakdown["missing_required"])) / len(required)) if required else 0
+    nice_score = round(5 * (len(nice) - len(breakdown["missing_nice"])) / len(nice)) if nice else 0
+
+    breakdown["points"] = {"skills": skill_score, "techs": tech_score, "title": title_score,
+                           "seniority": seniority_score, "domain": domain_score, "years": exp_score,
+                           "depth": depth_score, "required": req_score, "nice": nice_score}
+    total = sum(breakdown["points"].values())
+    max_possible = 105
     pct = round(total / max_possible * 100)
     breakdown["pct"] = pct
+    breakdown["score_version"] = SCORE_VERSION
 
-    # --- Hard blocker: US-only role, candidate elsewhere ---
-    if "united states" not in fp["location"].lower():
-        blocker = work_auth_blocker(f"{job_title}\n{job_text}")
-        if blocker:
-            breakdown["blocked"] = blocker
+    # --- Who can take it: a restriction to another country blocks it ---
+    breakdown["eligibility"] = eligibility(job_text, job_title, location, source, fp["location"])
+    if breakdown["eligibility"]["status"] == "excluded":
+        breakdown["blocked"] = breakdown["eligibility"]["evidence"]
 
     return total, pct, breakdown
