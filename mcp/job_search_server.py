@@ -1180,12 +1180,12 @@ def _in_thread(fn, *args, **kwargs):
     return box["result"]
 
 
-def _with_db(fn, *args):
+def _with_db(fn, *args, **kwargs):
     """fn(conn, *args) on a connection opened in the calling thread (sqlite connections stay in theirs)."""
     import auto_apply
     conn = auto_apply.connect(DB_PATH)
     try:
-        return fn(conn, *args)
+        return fn(conn, *args, **kwargs)
     finally:
         conn.close()
 
@@ -1204,6 +1204,7 @@ def _apply_report(r: dict) -> str:
             lines.append(f"  Attempt #{f.get('attempt_id', '?')} Question {pending_number} ref {f.get('ref', '?')} ({f['type']}):")
             lines += [f"    {n}. {label}" for n, label in enumerate(f.get("options") or [], 1)]
             lines.append(f"  Resolve with apply_set_answer(job_id={r['job_id']}, question_ref={f.get('ref')!r}, answer=...)")
+            lines.append("  Remember: " + ("eligible (remember=true)" if f.get("rememberable") else "not eligible; application only"))
     if r.get("screenshot"):
         lines.append(f"Screenshot: {r['screenshot']}")
     return "\n".join(lines)
@@ -1257,7 +1258,7 @@ def apply_submit(job_id: int) -> str:
 
 @mcp.tool()
 def apply_set_answer(answer: str, key: str = "", question: str = "", options: str = "",
-                     job_id: int = 0, question_ref: str = "") -> str:
+                     job_id: int = 0, question_ref: str = "", remember: bool = False) -> str:
     """Store the user's own answer in the answer bank (~/.joberator/answers.json).
 
     Args:
@@ -1267,6 +1268,7 @@ def apply_set_answer(answer: str, key: str = "", question: str = "", options: st
         options: The question's offered options separated by | (keys the answer to that option set)
         job_id: Or resolve this job's recorded pending question, with question_ref
         question_ref: The attempt-qualified reference from apply_fill or answers pending; stale references are rejected
+        remember: Explicitly reuse an eligible employer-independent answer globally; defaults to this application only
     """
     import answers
     if job_id or question_ref:
@@ -1274,12 +1276,14 @@ def apply_set_answer(answer: str, key: str = "", question: str = "", options: st
             return "Pass a positive job_id and question_ref without a key, question or options."
         import auto_apply
         try:
-            result = _with_db(auto_apply.resolve_pending_answer, job_id, question_ref, answer)
+            result = _with_db(auto_apply.resolve_pending_answer, job_id, question_ref, answer, remember=remember)
         except ValueError as error:
             return f"Cannot save answer: {error}"
         return f"Saved {question_ref} for #{job_id}: {result['answer']}; refill to verify."
     if not (key or question):
         return "Pass a key or the exact question."
+    if remember:
+        return "Use job_id and question_ref to remember a verified pending answer."
     bank = answers.load_bank()
     try:
         answers.set_answer(bank, answer, key=key or None, question=question or None,

@@ -112,8 +112,8 @@ def test_resolve_uses_only_the_bank():
               "Will you require sponsorship to remain in your current location?"):
         assert A.resolve(q, b)[0] is None, (q, A.resolve(q, b))
     # the human's answer is kept for that exact question (and option set) and comes first
-    A.set_answer(b, "No", question="Can you work in the United States without requiring a visa?", options=["Yes", "No"])
-    assert A.resolve("Can you work in the United States without requiring a visa?*", b, "select", options=["No", "Yes"]) == ("No", "bank:question")
+    A.set_answer(b, "No", question="Can you work in the United States without requiring a visa?", options=["Yes", "No"], context=answer_context())
+    assert A.resolve("Can you work in the United States without requiring a visa?*", b, "select", options=["No", "Yes"], context=answer_context()) == ("No", "bank:question")
     assert A.resolve("Can you work in the United States without requiring a visa?", b, "select", options=["Y", "N"])[0] is None
     assert A.resolve("How many years of experience with Python?", b) == ("6", "bank:years_by_technology.python")
     assert A.resolve("How many years of experience with Rust?", b)[0] is None  # unknown tech: ask
@@ -139,8 +139,8 @@ def test_resolve_uses_only_the_bank():
     assert A.resolve("Why do you want to join us?", b)[0] is None
     assert A.resolve("Cover letter", b, cover_note="note") == ("note", "prep:cover_note")
     # an exact question the human answered once wins
-    A.set_answer(b, "Metabase", question="What is your favourite tool?")
-    assert A.resolve("What is your  favourite tool? ", b) == ("Metabase", "bank:question")
+    A.set_answer(b, "Metabase", question="What is your favourite tool?", context=answer_context())
+    assert A.resolve("What is your  favourite tool? ", b, context=answer_context()) == ("Metabase", "bank:question")
 
 
 def test_bank_roundtrip_is_private():
@@ -158,11 +158,11 @@ def test_cache_preserves_comparisons_and_option_meaning():
                         ("3-5 years", "3/5 years"), ("at least 5", "less than 5"),
                         ("more than 5", "no more than 5")):
         b = {"answers": {}, "questions": {}}
-        A.set_answer(b, "Yes", question="Would you accept a threshold of " + left)
-        assert A.resolve("Would you accept a threshold of " + left, b)[0] == "Yes"
-        assert A.resolve("Would you accept a threshold of " + right, b)[0] is None, (left, right)
-        A.set_answer(b, left, question="Which threshold applies to this experience requirement?", options=[left, "Other"])
-        assert A.resolve("Which threshold applies to this experience requirement?", b, options=[right, "Other"])[0] is None
+        A.set_answer(b, "Yes", question="Would you accept a threshold of " + left, context=answer_context())
+        assert A.resolve("Would you accept a threshold of " + left, b, context=answer_context())[0] == "Yes"
+        assert A.resolve("Would you accept a threshold of " + right, b, context=answer_context())[0] is None, (left, right)
+        A.set_answer(b, left, question="Which threshold applies to this experience requirement?", options=[left, "Other"], context=answer_context())
+        assert A.resolve("Which threshold applies to this experience requirement?", b, options=[right, "Other"], context=answer_context())[0] is None
     # Delimiters in labels cannot impersonate another option set.
     assert A.question_key("Q", ["a | b", "c"]) != A.question_key("Q", ["a", "b | c"])
     # Old punctuation-losing cache entries cannot authorize a new answer.
@@ -181,6 +181,7 @@ def test_qualified_options_need_explicit_per_key_synonyms_or_human_pick():
 
     class Page:
         value = ""
+        url = "https://boards.greenhouse.io/fakeco/jobs/1"
 
         def select_option(self, selector, label=None, **kwargs):
             self.value = label or ""
@@ -188,7 +189,7 @@ def test_qualified_options_need_explicit_per_key_synonyms_or_human_pick():
         def eval_on_selector(self, selector, script):
             return self.value
 
-    f = {"type": "select", "label": q, "required": False, "id": "auth", "options": options}
+    f = {"type": "select", "label": q, "required": False, "id": "auth", "field_id": "id:question", "options": options}
     e = AA._process_field(Page(), f, b, "", "")
     assert e["outcome"] == "needs_input" and qualified in e["source"], e
     single = {"type": "checkbox_single", "options": [{"id": "claim", "label": qualified}]}
@@ -203,13 +204,13 @@ def test_qualified_options_need_explicit_per_key_synonyms_or_human_pick():
     assert AA._fill_field(checkbox, single, "Yes")[0] == "needs_input"
     assert not checkbox.checked
     assert AA._fill_field(checkbox, single, qualified) == ("filled", "checked")
-    A.set_answer(b, qualified, question=q, options=options)
-    assert A.resolve(q, b, "select", options=list(reversed(options))) == (qualified, "bank:question")
+    A.set_answer(b, qualified, question=q, options=options, context=answer_context())
+    assert A.resolve(q, b, "select", options=list(reversed(options)), context=answer_context()) == (qualified, "bank:question")
     e = AA._process_field(Page(), f, b, "", "")
     assert e["outcome"] == "filled" and e["answer"] == qualified, e
     assert A.resolve(q, b, "select", options=[qualified + " (verified)", "No"]) == ("Yes", "bank:work_authorization.brazil.authorized")
     # A question-only answer does not authorize a newly qualified option set.
-    A.set_answer(b, qualified, question=q)
+    A.set_answer(b, qualified, question=q, context=answer_context())
     assert A.resolve(q, b, "select", options=[qualified + " (verified)", "No"])[0] == "Yes"
 
 
@@ -585,10 +586,17 @@ class HumanAnswerPage(ReactPhonePage):
     def __init__(self, question="Are you currently located in the UK? *"):
         super().__init__(["Yes", "No"])
         self.fields = [{"id": "question", "type": "combobox", "label": question, "required": True}]
+        self.url = "https://boards.greenhouse.io/fakeco/jobs/1"
+        self.fields[0]["field_id"] = "id:question"
         self.presses = []
 
     def press(self, key):
         self.presses.append(key)
+
+
+def answer_context():
+    page = HumanAnswerPage()
+    return AA._field_context(page, page.fields[0])
 
 
 def test_pending_references_reject_refill_option_reordering():
@@ -598,7 +606,8 @@ def test_pending_references_reject_refill_option_reordering():
 
     def record(options):
         AA.log_attempt(conn, job, "fill", "needs_input", fields=[{"question": question, "type": "combobox",
-            "required": True, "outcome": "needs_input", "options": options, "cache_key": A.question_key(question, options)}])
+            "required": True, "outcome": "needs_input", "options": options, "context": answer_context(),
+            "cache_key": A.question_key(question, options, answer_context())}])
         return AA.pending_questions(conn, job)[0]
 
     shown = record(["Yes", "No"])
@@ -640,6 +649,115 @@ class ContextAnswerPage:
         pass
 
 
+def test_application_scope_keeps_employer_and_job_identity():
+    pairs = [
+        ("https://boards.greenhouse.io/embed/job_app?for=EmployerA&token=111", "https://boards.greenhouse.io/embed/job_app?for=EmployerB&token=222"),
+        ("https://boards.greenhouse.io/embed/job_app?for=EmployerA&token=111", "https://boards.greenhouse.io/embed/job_app?for=EmployerA&token=222"),
+        ("https://boards.greenhouse.io/embed/job_app?for=EmployerA&gh_jid=111", "https://boards.greenhouse.io/embed/job_app?for=EmployerB&gh_jid=111"),
+        ("https://jobs.lever.co/employer-a/posting-1/apply", "https://jobs.lever.co/employer-b/posting-1/apply"),
+        ("https://jobs.ashbyhq.com/employer-a/job-1/application", "https://jobs.ashbyhq.com/employer-a/job-2/application"),
+        ("https://unknown.example/apply?company=A&posting=1", "https://unknown.example/apply?company=B&posting=2"),
+        ("https://unknown.example/apply?token=111&token=222", "https://unknown.example/apply?token=222&token=111"),
+        ("https://boards.greenhouse.io/EmployerA/jobs/111?for=EmployerB&token=222", "https://boards.greenhouse.io/EmployerA/jobs/111?for=EmployerC&token=333"),
+    ]
+    for left, right in pairs:
+        page = ContextAnswerPage()
+        page.url = left
+        first = AA._field_context(page, page.fields[0])
+        page.url = right
+        assert first != AA._field_context(page, page.fields[0]), (left, right, first)
+    for url, ats, board, job in (
+        ("https://boards.greenhouse.io/embed/job_app?token=111&for=EmployerA", "greenhouse", "EmployerA", "111"),
+        ("https://jobs.lever.co/employer-a/posting-1/apply", "lever", "employer-a", "posting-1"),
+        ("https://jobs.ashbyhq.com/employer-a/job-1/application", "ashby", "employer-a", "job-1"),
+    ):
+        identity = AA._application_identity(url)
+        assert identity["ats"] == ats and identity["board"] == board and identity["job"] == job, identity
+    assert AA._application_identity("https://UNKNOWN.example/apply?b=2&a=1") == AA._application_identity("https://unknown.example/apply?a=1&b=2")
+
+
+def test_human_answers_default_to_one_application_and_ignore_old_globals():
+    question = "Have you previously worked for us?"
+    page = ContextAnswerPage(question)
+    page.fields = page.fields[:1]
+    b = bank()
+    b["questions"][A.question_key(question)] = "Yes, for another employer"
+    first = AA.fill_page(page, b, "", "")
+    assert first[0]["outcome"] == "needs_input" and first[0]["context"], first
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=first)
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    AA.resolve_pending_answer(conn, job, AA.pending_questions(conn, job)[0]["ref"], "No", bank_path=path)
+    saved = A.load_bank(path)
+    assert AA.fill_page(page, saved, "", "")[0]["outcome"] == "filled"
+    page.url = "https://boards.greenhouse.io/another-employer/jobs/one"
+    assert AA.fill_page(page, saved, "", "")[0]["outcome"] == "needs_input"
+    assert A.resolve("Email", saved)[0] is None  # no canonical fact was invented
+    A.set_answer(saved, "fake@example.com", key="email")
+    assert A.resolve("Email", saved)[0] == "fake@example.com"  # canonical keys stay global
+
+
+def test_remember_is_explicit_and_rejects_employer_relative_questions():
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    for question in ("Have you previously worked for us?", "Do our policies apply to you?", "Can we contact you?",
+                     "Have you worked here before?", "Are you interested in this company?", "Can you perform this role?",
+                     "Have you applied to this position?", "Do you know anyone at Fakeco?", "Do you have relatives employed elsewhere?",
+                     "Have you previously worked abroad?", "Were you referred by someone?", "Please specify", "Other", "Explain", "If yes, please explain"):
+        page = ContextAnswerPage(question)
+        page.fields = page.fields[:1]
+        fields = AA.fill_page(page, bank(), "", "")
+        AA.log_attempt(conn, job, "fill", "needs_input", fields=fields)
+        row = AA.pending_questions(conn, job)[0]
+        assert row["rememberable"] is False, (question, row)
+        try:
+            AA.resolve_pending_answer(conn, job, row["ref"], "No", bank_path=path, remember=True)
+        except ValueError as error:
+            assert "remember" in str(error).lower()
+        else:
+            raise AssertionError("employer-relative or generic answer must not be remembered: " + question)
+    assert not os.path.exists(path)
+    question = "Which programming language do you prefer?"
+    page = ContextAnswerPage(question)
+    page.fields = page.fields[:1]
+    fields = AA.fill_page(page, bank(), "", "")
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=fields)
+    row = AA.pending_questions(conn, job)[0]
+    assert row["rememberable"] is True, row
+    AA.resolve_pending_answer(conn, job, row["ref"], "Python", bank_path=path, remember=True)
+    page.url = "https://boards.greenhouse.io/another-employer/jobs/two"
+    filled = AA.fill_page(page, A.load_bank(path), "", "")
+    assert filled[0]["outcome"] == "filled" and filled[0]["answer"] == "Python", filled
+
+
+def test_cli_remember_requires_explicit_eligible_choice():
+    import subprocess
+    conn = new_db()
+    job = add_job(conn, status="needs_input")
+    page = ContextAnswerPage("Which programming language do you prefer?")
+    page.fields = page.fields[:1]
+    fields = AA.fill_page(page, bank(), "", "")
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=fields)
+    row = AA.pending_questions(conn, job)[0]
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    cli = [sys.executable, os.path.join(ROOT, "scripts", "apply.py"), "--db", db, "answers"]
+    listed = subprocess.run(cli + ["pending", str(job)], text=True, capture_output=True)
+    assert listed.returncode == 0 and "Remember: eligible" in listed.stdout, listed
+    saved = subprocess.run(cli + ["resolve", str(job), row["ref"], "Python", "--remember"], text=True, capture_output=True)
+    assert saved.returncode == 0, saved.stderr
+    page.url = "https://jobs.lever.co/another-company/different-posting/apply"
+    assert AA.fill_page(page, A.load_bank(), "", "")[0]["answer"] == "Python"
+    page.fields[0]["label"] = "Have you previously worked for us?"
+    AA.log_attempt(conn, job, "fill", "needs_input", fields=AA.fill_page(page, bank(), "", ""))
+    row = AA.pending_questions(conn, job)[0]
+    before = A.load_bank()
+    refused = subprocess.run(cli + ["resolve", str(job), row["ref"], "No", "--remember"], text=True, capture_output=True)
+    assert refused.returncode != 0 and "remember" in refused.stderr.lower(), refused
+    assert A.load_bank() == before
+
+
 def test_generic_answers_are_scoped_to_the_form_and_field():
     b = bank()
     global_key = A.question_key("Please specify")
@@ -665,7 +783,7 @@ def test_generic_answers_are_scoped_to_the_form_and_field():
 def test_repeated_global_questions_are_ambiguous_even_when_not_generic():
     question = "Describe your relevant professional experience?"
     b = bank()
-    A.set_answer(b, "A globally cached answer", question=question)
+    A.set_answer(b, "A globally cached answer", question=question, context=answer_context(), remember=True)
     fields = AA.fill_page(ContextAnswerPage(question), b, "", "")
     assert all(f["outcome"] == "needs_input" for f in fields), fields
     assert len({f["cache_key"] for f in fields}) == 2 and all(f["context"] for f in fields), fields
@@ -700,7 +818,7 @@ def test_late_duplicate_invalidates_the_earlier_global_answer():
 
     page = ConditionalPage(question)
     b = bank()
-    A.set_answer(b, "A globally cached answer", question=question)
+    A.set_answer(b, "A globally cached answer", question=question, context=answer_context(), remember=True)
     fields = AA.fill_page(page, b, "", "")
     assert len(fields) == 2 and all(f["outcome"] == "needs_input" for f in fields), fields
     assert not any(page.values.values()), page.values
@@ -711,7 +829,7 @@ def test_pending_answer_cli_closes_the_react_select_loop():
     page = HumanAnswerPage()
     fields = AA.fill_page(page, bank(), "", "")
     assert fields[0]["outcome"] == "needs_input", fields
-    assert fields[0]["options"] == ["Yes", "No"] and fields[0]["cache_key"] == A.question_key(page.fields[0]["label"], ["Yes", "No"]), fields
+    assert fields[0]["options"] == ["Yes", "No"] and fields[0]["cache_key"] == A.question_key(page.fields[0]["label"], ["Yes", "No"], fields[0]["context"]), fields
     assert not page.picked and "Escape" in page.presses
     conn = new_db()
     job = add_job(conn, status="needs_input")
@@ -748,12 +866,12 @@ def test_pending_answers_support_free_text_and_legacy_schema():
     columns = {r[1] for r in conn.execute("PRAGMA table_info(application_answers)")}
     assert {"options", "cache_key"} <= columns, columns
     question = "What is your favourite compiler?*"
-    key = A.question_key(question)
+    key = A.question_key(question, context=answer_context())
     AA.log_attempt(conn, 42, "fill", "needs_input", fields=[{"question": question, "type": "text", "required": True,
-                    "outcome": "needs_input", "options": [], "cache_key": key}])
+                    "outcome": "needs_input", "options": [], "cache_key": key, "context": answer_context()}])
     path = os.path.join(tempfile.mkdtemp(), "answers.json")
     AA.resolve_pending_answer(conn, 42, AA.pending_questions(conn, 42)[0]["ref"], "Example Compiler", bank_path=path)
-    assert A.resolve(question.rstrip("*"), A.load_bank(path)) == ("Example Compiler", "bank:question")
+    assert A.resolve(question.rstrip("*"), A.load_bank(path), context=answer_context()) == ("Example Compiler", "bank:question")
     attempt = AA.log_attempt(conn, 43, "fill", "needs_input")
     conn.execute("INSERT INTO application_answers (attempt_id, job_id, question, field_type, outcome) VALUES (?, 43, 'Legacy question', 'combobox', 'needs_input')", (attempt,))
     conn.commit()
@@ -785,7 +903,7 @@ def test_cached_answer_stops_if_options_change_between_probe_and_selection():
 
     page = ChangingOptions()
     b = bank()
-    A.set_answer(b, "No", question=page.fields[0]["label"], options=["Yes", "No"])
+    A.set_answer(b, "No", question=page.fields[0]["label"], options=["Yes", "No"], context=answer_context())
     fields = AA.fill_page(page, b, "", "")
     assert fields[0]["outcome"] == "needs_input" and not page.picked, fields
 
@@ -1018,8 +1136,10 @@ def browser_tests(settings, base):
     r = AA.fill_job(conn, j, "auto", settings, qualified_bank)
     qualified = "Yes, I am a US citizen or permanent resident"
     assert r["status"] == "needs_input" and qualified in r["reason"], r
-    A.set_answer(qualified_bank, qualified, question="Are you legally authorized to work in Brazil?",
-                 options=[qualified, "No"])
+    qualified_path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    A.save_bank(qualified_bank, qualified_path)
+    AA.resolve_pending_answer(conn, j, AA.pending_questions(conn, j)[0]["ref"], "1", bank_path=qualified_path)
+    qualified_bank = A.load_bank(qualified_path)
     r = AA.fill_job(conn, j, "review", settings, qualified_bank)
     assert r["status"] == "ready_to_submit" and r["fields"][0]["answer"] == qualified, r
 
@@ -1082,7 +1202,10 @@ def browser_tests(settings, base):
     assert r["status"] == "needs_input" and "favourite internal tool" in r["reason"], r
     assert [p["question"] for p in AA.pending_questions(conn, lv)] == [
         "What is your favourite internal tool at your current job?✱"]
-    A.set_answer(b, "Metabase", question="What is your favourite internal tool at your current job?✱")
+    lever_path = os.path.join(tempfile.mkdtemp(), "answers.json")
+    A.save_bank(b, lever_path)
+    AA.resolve_pending_answer(conn, lv, AA.pending_questions(conn, lv)[0]["ref"], "Metabase", bank_path=lever_path)
+    b = A.load_bank(lever_path)
     # #6: auto mode never submits generated free text (the cover note answers "why Fakeco")
     r = AA.fill_job(conn, lv, "auto", settings, b)
     assert r["status"] == "ready_to_submit" and "never submits generated" in r["reason"], r

@@ -130,6 +130,23 @@ def needs_question_context(question: str) -> bool:
                 or (len(q.split()) < 4 and classify(question)[0] is None))
 
 
+def can_remember(question: str, companies=()) -> bool:
+    """Only employer-independent, specific questions may be explicitly reused globally."""
+    if needs_question_context(question):
+        return False
+    q = fold(question)
+    if re.search(r"\b(us|our|ours|we|here|relatives?|referred)\b|\bpreviously worked\b|\bthis (company|role|position)\b", q):
+        return False
+    if isinstance(companies, str):
+        companies = [companies]
+    return not any(fold(company) and re.search(r"(?<!\w)" + re.escape(fold(company)) + r"(?!\w)", q)
+                   for company in companies)
+
+
+def context_companies(context):
+    return [context.get("company", ""), context.get("application", {}).get("board", "")] if context else []
+
+
 def question_key(question: str, options=None, context=None) -> str:
     """Keep punctuation and comparisons; v2 invalidates old, potentially ambiguous keys."""
     def normalise(text):
@@ -142,14 +159,19 @@ def question_key(question: str, options=None, context=None) -> str:
     return "v2:" + json.dumps(parts, ensure_ascii=False)
 
 
-def set_answer(bank: dict, value, key: str = None, question: str = None, options=None, context=None) -> dict:
+def set_answer(bank: dict, value, key: str = None, question: str = None, options=None, context=None,
+               remember: bool = False) -> dict:
     """Store a canonical answer (key) or the answer to one exact question (and option set)."""
     if key:
         bank["answers"][key] = value
     elif question:
-        if needs_question_context(question) and not context:
-            raise ValueError("Generic questions need a form/field context; use answers pending and resolve its reference")
+        if not context or not context.get("application") or not context.get("field"):
+            raise ValueError("Human answers need an application context; use answers pending and resolve its reference")
+        if remember and (not any(context_companies(context)) or not can_remember(question, context_companies(context))):
+            raise ValueError("Cannot remember a generic or employer-relative question globally")
         bank["questions"][question_key(question, options, context)] = value
+        if remember:
+            bank.setdefault("remembered", {})[question_key(question, options)] = value
     else:
         raise ValueError("pass a key or a question")
     return bank
@@ -252,13 +274,14 @@ def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str
     "default:decline"). answer for a decline is the marker DECLINE_MARK, picked among the options later.
     """
     cache = bank.get("questions", {})
-    scoped = needs_question_context(question) or ambiguous
-    if scoped and not context:
-        return None, "ambiguous question needs its form and field context"
-    k = question_key(question, options, context if scoped else None)
-    if cache.get(k) not in (None, ""):  # the human's own answer to this exact question comes first
+    k = question_key(question, options, context) if context else None
+    if k and cache.get(k) not in (None, ""):
         return cache[k], "bank:question"
-    if scoped:
+    if not ambiguous and can_remember(question, context_companies(context)):
+        remembered = bank.get("remembered", {}).get(question_key(question, options))
+        if remembered not in (None, ""):
+            return remembered, "bank:question"
+    if needs_question_context(question) or ambiguous:
         return None, "ask the human for this form and field (ambiguous question)"
     key, detail = classify(question)
     answers = bank.get("answers", {})

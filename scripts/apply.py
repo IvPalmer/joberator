@@ -10,7 +10,7 @@
     python scripts/apply.py answers pending 12
     python scripts/apply.py answers resolve 12 57:abc123... 2   # displayed attempt:question-ref, option 2
     python scripts/apply.py answers set notice_period "2 weeks"
-    python scripts/apply.py answers set --question "How did you hear about us?" "LinkedIn"
+    python scripts/apply.py answers resolve 12 57:abc123... "Python" --remember  # eligible questions only
 
 Settings: "auto_apply" in ~/.joberator/config.json (min_score, daily_cap, resume_path, headless,
 browser_executable). Answers: ~/.joberator/answers.json (copy mcp/answers.example.json).
@@ -61,6 +61,7 @@ def main(argv=None):
     resolve.add_argument("job_id", type=int)
     resolve.add_argument("question_ref", help="attempt-qualified reference printed by answers pending")
     resolve.add_argument("answer", nargs="+")
+    resolve.add_argument("--remember", action="store_true", help="reuse an eligible employer-independent answer globally")
     s = asub.add_parser("set")
     s.add_argument("--question", help="store the answer for this exact question")
     s.add_argument("--options", help="the question's offered options, separated by |")
@@ -75,6 +76,7 @@ def main(argv=None):
                     questions = auto_apply.pending_questions(conn, args.job_id)
                     for question in questions:
                         print(f"Job #{question['job_id']} Attempt #{question['attempt_id']} Question {question['number']} ref {question['ref']}: {question['question']} ({question['field_type']})")
+                        print("  Remember: " + ("eligible (--remember)" if question["rememberable"] else "not eligible; application only"))
                         for n, label in enumerate(question["options"] or [], 1):
                             print(f"  {n}. {label}")
                         if not question["cache_key"]:
@@ -84,7 +86,7 @@ def main(argv=None):
                     if not questions:
                         print("No pending questions")
                 else:
-                    result = auto_apply.resolve_pending_answer(conn, args.job_id, args.question_ref, " ".join(args.answer))
+                    result = auto_apply.resolve_pending_answer(conn, args.job_id, args.question_ref, " ".join(args.answer), remember=args.remember)
                     print(f"Saved {result['ref']} for #{args.job_id}: {result['answer']}; refill to verify")
             except ValueError as error:
                 print(str(error), file=sys.stderr)

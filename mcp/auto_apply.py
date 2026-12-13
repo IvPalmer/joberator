@@ -134,6 +134,10 @@ def log_attempt(conn, job_id, action, result, mode=None, ats=None, url=None, rea
         f["attempt_id"] = cur.lastrowid
         f["ref"] = _question_ref(cur.lastrowid, cache_key or str(answer_row.lastrowid))
     conn.commit()
+    eligibility = {q["ref"]: q["rememberable"] for q in pending_questions(conn, job_id)}
+    for f in fields:
+        if f["outcome"] == "needs_input":
+            f["rememberable"] = eligibility.get(f["ref"], False)
     return cur.lastrowid
 
 
@@ -804,20 +808,51 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _field_context(page, f: dict):
-    url = urllib.parse.urlparse(str(getattr(page, "url", "")))
-    identity = f.get("field_id") or f.get("name")
-    if not url.netloc or not identity:
+def _application_identity(url: str):
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.netloc:
         return None
-    form_query = [(k, v) for k, v in urllib.parse.parse_qsl(url.query)
-                  if k in ("gh_jid", "job_id", "jobId", "form_id")]
-    return {"host": url.netloc.lower(), "form": url.path + ("?" + urllib.parse.urlencode(form_query) if form_query else ""),
-            "form_id": f.get("form_id", ""), "field": identity}
+    host = parsed.netloc.lower()
+    hostname = (parsed.hostname or "").lower()
+    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    path = [urllib.parse.unquote(part) for part in parsed.path.split("/") if part]
+    board, job, ats = None, None, None
+    if hostname.endswith(".greenhouse.io"):
+        ats = "greenhouse"
+        if len(path) >= 3 and path[1] == "jobs":
+            board, job = path[0], path[2]
+        elif path[:2] == ["embed", "job_app"]:
+            boards = {v for k, v in query if k == "for" and v}
+            jobs = {v for k, v in query if k in ("token", "gh_jid") and v}
+            if len(boards) == len(jobs) == 1:
+                board, job = next(iter(boards)), next(iter(jobs))
+    elif hostname.endswith(".lever.co") or hostname.endswith(".ashbyhq.com"):
+        ats = "lever" if hostname.endswith(".lever.co") else "ashby"
+        if len(path) >= 2 and path[1] not in ("apply", "application", "jobs"):
+            board, job = path[:2]
+    if board and job:
+        conflicting = ats == "greenhouse" and any(
+            (k == "for" and v != board) or (k in ("token", "gh_jid") and v != job) for k, v in query)
+        if not conflicting:
+            return {"host": host, "ats": ats, "board": board, "job": job}
+    full_url = urllib.parse.urlunsplit((parsed.scheme.lower(), host, parsed.path or "/",
+                                       urllib.parse.urlencode(sorted(query, key=lambda item: item[0])), parsed.fragment))
+    return {"host": host, "url": full_url}
 
 
-def _prepare_questions(page, fields):
+def _field_context(page, f: dict):
+    application = _application_identity(str(getattr(page, "url", "")))
+    identity = f.get("field_id") or f.get("name")
+    if not application or not identity:
+        return None
+    return {"application": application, "form_id": f.get("form_id", ""), "field": identity,
+            "company": f.get("_company") or application.get("board", "")}
+
+
+def _prepare_questions(page, fields, company=""):
     groups = {}
     for f in fields:
+        f["_company"] = company
         try:
             f["_question_options"] = _field_options(page, f)
         except Exception as error:  # noqa: BLE001
@@ -832,7 +867,7 @@ def _prepare_questions(page, fields):
     return fields
 
 
-def fill_page(page, bank: dict, cover_note: str, resume_path: str):
+def fill_page(page, bank: dict, cover_note: str, resume_path: str, company: str = ""):
     """Answer every field on the open form, then read every field back.
 
     Each log entry's "answer" is the field's final value as read back (a file adds its sha256), so
@@ -842,7 +877,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     """
     log, seen, country_choices = [], set(), {}
     for _ in range(3):  # filling can reveal more questions (conditional fields): answer those too
-        new = [f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS)) if _fid(f) not in seen]
+        new = [f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS), company) if _fid(f) not in seen]
         for f in new:
             seen.add(_fid(f))
             if f.get("country_control") in country_choices:
@@ -856,7 +891,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         # let change/blur handlers run before looking again
         page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
         page.wait_for_timeout(300)
-    current = {_fid(f): f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS))}
+    current = {_fid(f): f for f in _prepare_questions(page, page.evaluate(EXTRACT_JS), company)}
     if any(fid not in seen for fid in current):
         log.append({"question": "(form)", "type": "form", "required": True, "answer": None,
                     "source": "the form keeps adding questions", "outcome": "needs_input"})
@@ -870,7 +905,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
         fresh = current.get(_fid(f), f if f["type"] == "file" else None)
         changed = fresh is None or any(f.get(k) != fresh.get(k) for k in
                                       ("type", "label", "required", "options", "option_items"))
-        if fresh and fresh.get("_ambiguous_question") and not e.get("context"):
+        if fresh and fresh.get("_ambiguous_question") and not f.get("_resolved_scoped"):
             e["context"] = _field_context(page, fresh)
             e["outcome"] = "needs_input"
             e["source"] += "; repeated global question is ambiguous; resolve each field separately"
@@ -898,9 +933,8 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
             try:
                 e["options"] = _field_options(page, fresh)
                 e["question"] = fresh.get("label") or e["question"]
-                scoped = bank_mod.needs_question_context(e["question"]) or fresh.get("_ambiguous_question")
-                e["context"] = _field_context(page, fresh) if scoped else None
-                e["cache_key"] = bank_mod.question_key(e["question"], e["options"], e["context"]) if not scoped or e["context"] else None
+                e["context"] = _field_context(page, fresh)
+                e["cache_key"] = bank_mod.question_key(e["question"], e["options"], e["context"]) if e["context"] else None
             except Exception as error:  # noqa: BLE001
                 e["cache_key"] = None
                 e["source"] += f"; could not read offered options: {str(error).splitlines()[0][:80]}"
@@ -937,10 +971,9 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         entry.update(outcome="needs_input", options=[], cache_key=None,
                      source=f"could not read offered options: {str(error).splitlines()[0][:80]}")
         return entry
-    scoped = bank_mod.needs_question_context(question) or f.get("_ambiguous_question")
-    context = _field_context(page, f) if scoped else None
+    context = _field_context(page, f)
     entry.update(options=labels, context=context,
-                 cache_key=bank_mod.question_key(question, labels, context) if not scoped or context else None)
+                 cache_key=bank_mod.question_key(question, labels, context) if context else None)
     f["_cache_context"] = context
     if f["type"] == "password":
         entry.update(outcome="needs_input", source="login wall")
@@ -973,6 +1006,7 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         answer, source = bank_mod.resolve(question, bank, f["type"], cover_note, labels or None,
                                           context=context, ambiguous=bool(f.get("_ambiguous_question")))
     entry["source"] = source
+    f["_resolved_scoped"] = source == "bank:question" and context is not None and bank.get("questions", {}).get(entry["cache_key"]) not in (None, "")
     if source == "bank:question":
         f["_answer_cache_key"] = entry["cache_key"]
     intended = None
@@ -1192,7 +1226,7 @@ def fill_job(conn, job_id: int, mode: str = "review", settings: dict = None, ban
         blocker = page.evaluate(BLOCKER_JS)
         if blocker:
             return finish("needs_input", f"{blocker}: finish by hand", _screenshot(page, folder, action))
-        fields = fill_page(page, bank, prep["cover_note"] if prep["ok"] else "", settings["resume_path"])
+        fields = fill_page(page, bank, prep["cover_note"] if prep["ok"] else "", settings["resume_path"], company=job.get("company") or "")
         shot = _screenshot(page, folder, action)
         pending = [f for f in fields if f["outcome"] == "needs_input"]
         if not fields:
@@ -1275,19 +1309,30 @@ def pending_questions(conn, job_id: int = None) -> list:
                 for question in pending_questions(conn, row[0])]
     last = last_attempt(conn, job_id)
     pending = [a for a in (last or {}).get("answers", []) if a["outcome"] == "needs_input"]
-    return [dict(a, number=n, job_id=job_id) for n, a in enumerate(pending, 1)]
+    all_keys = [bank_mod.question_key(a["question"], a["options"]) for a in (last or {}).get("answers", [])]
+    out = []
+    for n, answer in enumerate(pending, 1):
+        context = answer.get("context") or {}
+        rememberable = bool(context.get("application") and context.get("field") and any(bank_mod.context_companies(context))
+                            and answer.get("cache_key") and all_keys.count(bank_mod.question_key(answer["question"], answer["options"])) == 1
+                            and answer["field_type"] not in ("password", "file", "form", "iti_phone", "iti_country", "phone_country_combo")
+                            and bank_mod.can_remember(answer["question"], bank_mod.context_companies(context)))
+        out.append(dict(answer, number=n, job_id=job_id, rememberable=rememberable))
+    return out
 
 
-def resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None) -> dict:
+def resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None,
+                           remember: bool = False) -> dict:
     # Keep the displayed attempt current until the chosen label is saved.
     conn.execute("BEGIN IMMEDIATE")
     try:
-        return _resolve_pending_answer(conn, job_id, question_ref, answer, bank_path)
+        return _resolve_pending_answer(conn, job_id, question_ref, answer, bank_path, remember)
     finally:
         conn.rollback()
 
 
-def _resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None) -> dict:
+def _resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, bank_path: str = None,
+                            remember: bool = False) -> dict:
     last = last_attempt(conn, job_id)
     attempt = str(question_ref).partition(":")[0]
     if not last or not attempt.isdigit() or int(attempt) != last["id"]:
@@ -1299,9 +1344,10 @@ def _resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, b
     question = matches[0]
     options, cache_key = question["options"], question["cache_key"]
     context = question.get("context")
-    if options is None or not cache_key or cache_key != bank_mod.question_key(question["question"], options, context) or (
-            bank_mod.needs_question_context(question["question"]) and not context):
+    if options is None or not cache_key or not context or not context.get("application") or not context.get("field") or cache_key != bank_mod.question_key(question["question"], options, context):
         raise ValueError("Refill this job to record its current options and cache key first")
+    if remember and not question["rememberable"]:
+        raise ValueError("Cannot remember this generic, ambiguous or employer-relative question globally")
     if question["field_type"] in ("password", "file", "form", "iti_phone", "iti_country", "phone_country_combo"):
         raise ValueError("This field needs its configured bank entry or manual form action")
     value = str(answer).strip()
@@ -1320,7 +1366,7 @@ def _resolve_pending_answer(conn, job_id: int, question_ref: str, answer: str, b
     elif question["field_type"] in ("combobox", "select", "radio", "buttons", "checkbox", "checkbox_single"):
         raise ValueError("Refill this job to read the offered options before answering")
     bank = bank_mod.load_bank(bank_path)
-    bank["questions"][cache_key] = value
+    bank_mod.set_answer(bank, value, question=question["question"], options=options, context=context, remember=remember)
     bank_mod.save_bank(bank, bank_path)
     return {"job_id": job_id, "number": question["number"], "attempt_id": last["id"], "ref": question_ref,
-            "question": question["question"], "answer": value, "cache_key": cache_key}
+            "question": question["question"], "answer": value, "cache_key": cache_key, "remembered": remember}

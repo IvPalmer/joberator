@@ -125,10 +125,10 @@ def test_auto_apply_tools():
     assert "fill needs a queued" in server.apply_fill(job_id)  # nothing opens for a job not in the queue
     assert "submit needs a job in ready_to_submit" in server.apply_submit(job_id)
     assert server.apply_set_answer("2 weeks", key="notice_period") == "Saved under answers.notice_period."
-    assert server.apply_set_answer("LinkedIn", question="How did you hear about Applyco?") == "Saved under questions."
+    assert server.apply_set_answer("LinkedIn", question="How did you hear about Applyco?").startswith("Cannot save answer")
     assert server.apply_set_answer("x").startswith("Pass a key")
     bank = answers.load_bank()
-    assert bank["answers"]["notice_period"] == "2 weeks" and answers.resolve("How did you hear about Applyco?", bank)[0] == "LinkedIn"
+    assert bank["answers"]["notice_period"] == "2 weeks" and answers.resolve("How did you hear about Applyco?", bank)[0] is None
     assert "Invalid" not in server.update_job_status(job_id, "needs_input")
 
 
@@ -138,8 +138,10 @@ def test_apply_set_answer_resolves_recorded_pending_question():
     out = server.save_job("Engineer", "Pendingco", url="https://example.com/pending")
     job_id = int(out.split("#")[1].split(":")[0])
     question = "Are you currently located in the UK? *"
+    context = {"application": auto_apply._application_identity("https://boards.greenhouse.io/pendingco/jobs/42"),
+               "field": "id:question", "company": "Pendingco", "form_id": "application_form"}
     fields = [{"question": question, "type": "combobox", "required": True, "outcome": "needs_input",
-               "options": ["Yes", "No"], "cache_key": answers.question_key(question, ["Yes", "No"])}]
+               "options": ["Yes", "No"], "context": context, "cache_key": answers.question_key(question, ["Yes", "No"], context)}]
     conn = auto_apply.connect(server.DB_PATH)
     auto_apply.log_attempt(conn, job_id, "fill", "needs_input", fields=fields)
     conn.close()
@@ -147,14 +149,26 @@ def test_apply_set_answer_resolves_recorded_pending_question():
     assert "Question 1" in report and "1. Yes" in report and "2. No" in report, report
     assert fields[0]["ref"] in report and f"Attempt #{fields[0]['attempt_id']}" in report, report
     assert "Saved" in server.apply_set_answer("2", job_id=job_id, question_ref=fields[0]["ref"])
-    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"]) == ("No", "bank:question")
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"], context=context) == ("No", "bank:question")
+    elsewhere = dict(context, application=auto_apply._application_identity("https://boards.greenhouse.io/elsewhere/jobs/99"), company="Elsewhere")
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"], context=elsewhere)[0] is None
     old_ref = fields[0]["ref"]
     conn = auto_apply.connect(server.DB_PATH)
     fields[0]["options"] = ["No", "Yes"]
     auto_apply.log_attempt(conn, job_id, "fill", "needs_input", fields=fields)
     conn.close()
     assert "stale" in server.apply_set_answer("2", job_id=job_id, question_ref=old_ref).lower()
-    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"])[0] == "No"
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"], context=context)[0] == "No"
+    assert "Saved" in server.apply_set_answer("2", job_id=job_id, question_ref=fields[0]["ref"], remember=True)
+    assert answers.resolve(question, answers.load_bank(), options=["Yes", "No"], context=elsewhere)[0] == "Yes"
+    fields[0]["question"] = "Have you previously worked for us?"
+    fields[0]["cache_key"] = answers.question_key(fields[0]["question"], fields[0]["options"], context)
+    conn = auto_apply.connect(server.DB_PATH)
+    auto_apply.log_attempt(conn, job_id, "fill", "needs_input", fields=fields)
+    conn.close()
+    before = answers.load_bank()
+    assert "Cannot save" in server.apply_set_answer("2", job_id=job_id, question_ref=fields[0]["ref"], remember=True)
+    assert answers.load_bank() == before
 
 
 if __name__ == "__main__":
