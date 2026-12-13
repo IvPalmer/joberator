@@ -10,11 +10,9 @@
     "timezone": "America/Sao_Paulo (UTC-3)",
     "timezone_overlap": "Yes",
     "citizenship": "Brazilian",
-    "authorized_us": "No",
-    "authorized_brazil": "Yes",
-    "sponsorship": {
-      "remote_contractor": "No",
-      "us_employment": "Yes"
+    "work_authorization": {
+      "Brazil": {"authorized": "Yes", "sponsorship": "No"},
+      "United States": {"authorized": "No", "sponsorship": "Yes"}
     },
     "contractor_ok": "Yes",
     "remote_ok": "Yes",
