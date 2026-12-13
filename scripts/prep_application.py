@@ -164,7 +164,17 @@ def check_bullets(prep_text: str, facts: list) -> list:
     section = re.search(r"^#+\s*resume bullets.*?$(.*?)(?=^#+\s|\Z)", prep_text, re.I | re.M | re.S)
     if not section:
         return ["no '## Resume bullets' section"]
-    bullets = [m.group(1).strip() for m in re.finditer(r"^\s*[-*]\s+(.+)$", section.group(1), re.M)]
+    bullets, in_item, blank = [], False, False
+    for line in section.group(1).splitlines():
+        item = re.match(r"\s*[-*]\s+(.+)", line)
+        if item:
+            bullets.append(item.group(1).strip())
+            in_item = True
+        elif line.strip() and in_item and (line[0].isspace() or not blank):  # a continuation line
+            bullets[-1] += " " + line.strip()
+        elif line.strip():
+            in_item = False  # a paragraph between lists
+        blank = not line.strip()
     if not bullets:
         return ["the 'Resume bullets' section has no bullets"]
     problems = []

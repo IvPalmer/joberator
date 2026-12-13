@@ -147,6 +147,13 @@ def test_check_bullets():
     assert "number 12" in problems[0] and "no source fact" in problems[1]
     assert "unknown fact F999" in problems[2] and "number 20" in problems[3]
     assert prep.check_bullets("## Cover note\nhi", facts) == ["no '## Resume bullets' section"]
+    # a bullet's continuation lines are part of it
+    wrapped = f"## Resume bullets\n- Built Airflow pipelines [{tb}]\n  moving 200 TB a day\n- Cut cost [{cost}]\n"
+    problems = prep.check_bullets(wrapped, facts)
+    assert len(problems) == 1 and "number 200" in problems[0], problems
+    assert prep.check_bullets(f"## Resume bullets\n- Built Airflow pipelines\n  [{tb}]\n", facts) == []
+    after_text = f"## Resume bullets\n- Built pipelines [{tb}]\n\nMore:\n\n- Led 9 people [{tb}]\n"
+    assert len(prep.check_bullets(after_text, facts)) == 1
 
 
 def test_facts_and_check_commands():
