@@ -40,6 +40,21 @@
         <label><input type="radio" name="job_application[answers_attributes][5][boolean_value]" value="0"> No</label></div>
       <div class="field"><label for="q6">How did you hear about this job?</label>
         <input type="text" id="q6" name="job_application[answers_attributes][6][text_value]"></div>
+      <div class="field select__container"><label id="q7-label" for="q7">What is your current country of residence? <span class="asterisk">*</span></label>
+        <input id="q7" role="combobox" type="text" aria-labelledby="q7-label" aria-required="true" autocomplete="off" aria-expanded="false">
+        <input required tabindex="-1" aria-hidden="true" class="requiredInput" value="" style="opacity:0;height:1px">
+        <div id="q7-menu" role="listbox" style="display:none">
+          <div role="option">Argentina</div><div role="option">Brazil</div><div role="option">Chile</div></div></div>
+      <!-- the phone widget's country list: always in the DOM, hidden -->
+      <ul role="listbox" style="display:none"><li role="option">Brazil+55</li><li role="option">Chile+56</li></ul>
+      <script>
+        (function () {
+          const box = document.getElementById('q7'), menu = document.getElementById('q7-menu');
+          box.addEventListener('keydown', e => { if (e.key === 'ArrowDown') { menu.style.display = 'block'; box.setAttribute('aria-expanded', 'true'); } });
+          menu.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+            box.value = o.textContent; menu.style.display = 'none'; box.nextElementSibling.value = o.textContent; }));
+        })();
+      </script>
       <div class="field"><label>
         <input type="checkbox" name="job_application[data_compliance][gdpr_processing_consent_given]" value="1">
         I consent to the processing of my personal data for this application <span class="asterisk">*</span></label></div>

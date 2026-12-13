@@ -367,9 +367,11 @@ EXTRACT_JS = r"""
     }
     if (type === 'password') { fields.push({type: 'password', label: labelOf(el), required: true, id: id(el)}); continue; }
     if (type !== 'file' && !shown(el)) continue;
+    // react-select keeps a hidden required input next to each combobox: not a question
+    if (type !== 'file' && (el.getAttribute('aria-hidden') === 'true' || (el.tabIndex === -1 && !el.id && !el.name))) continue;
     const role = el.getAttribute('role');
     const f = {type: role === 'combobox' ? 'combobox' : (el.tagName === 'SELECT' ? 'select' : type),
-               label: labelOf(el), id: id(el), name: el.name || '', required: false};
+               label: labelOf(el), id: id(el), name: el.name || el.id || '', required: false};
     f.required = req(el, f.label);
     if (el.tagName === 'SELECT') f.options = [...el.options].filter(o => o.value !== '' && text(o)).map(o => text(o));
     fields.push(f);
@@ -432,6 +434,7 @@ CONFIRM_URL = re.compile(r"/(confirmation|thanks|thank[-_]you|submitted|success)
 
 def _open_form(page, url: str, ats: str):
     """Load the form page; follow an embedded ATS iframe. Returns the ATS name or ''."""
+    page.set_default_timeout(10000)
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     try:
         page.wait_for_load_state("networkidle", timeout=10000)
@@ -445,6 +448,28 @@ def _open_form(page, url: str, ats: str):
     if found.startswith("frame:"):
         return _open_form(page, found[6:], detect_ats(found[6:])[0] or "")
     return found
+
+
+def _fill_combobox(page, selector: str, answer):
+    """A react-select style combobox: open it from the keyboard, pick the one matching visible option."""
+    box = page.locator(selector)
+    box.focus()
+    page.keyboard.press("ArrowDown")
+    page.wait_for_timeout(300)
+    visible = page.locator('[role="option"]:visible')
+    options = [o.strip() for o in visible.all_inner_texts() if o.strip()]
+    opt = bank_mod.match_option(answer, options)
+    if opt is None and len(options) > 15 and answer != bank_mod.DECLINE_MARK:  # a long list: search it
+        page.keyboard.type(str(answer)[:40])
+        page.wait_for_timeout(800)
+        options = [o.strip() for o in visible.all_inner_texts() if o.strip()]
+        opt = bank_mod.match_option(answer, options)
+    if opt is None:
+        box.fill("")
+        page.keyboard.press("Escape")
+        return "needs_input", None
+    visible.filter(has_text=opt).first.click()
+    return "filled", opt
 
 
 def _fill_field(page, f: dict, answer, resume_path: str):
@@ -477,20 +502,7 @@ def _fill_field(page, f: dict, answer, resume_path: str):
         page.set_checked(sel(f["options"][0]["id"]), yes, force=True)
         return "filled", "checked" if yes else "unchecked"
     if t == "combobox":
-        page.click(sel(f["id"]))
-        page.wait_for_timeout(400)
-        options = [o.strip() for o in page.locator('[role="option"]').all_inner_texts() if o.strip()]
-        opt = bank_mod.match_option(answer, options)
-        if opt is None:
-            page.keyboard.type(str(answer)[:40])
-            page.wait_for_timeout(1200)
-            options = [o.strip() for o in page.locator('[role="option"]').all_inner_texts() if o.strip()]
-            opt = bank_mod.match_option(answer, options)
-        if opt is None:
-            page.keyboard.press("Escape")
-            return "needs_input", None
-        page.locator('[role="option"]').filter(has_text=opt).first.click()
-        return "filled", opt
+        return _fill_combobox(page, sel(f["id"]), answer)
     if answer == bank_mod.DECLINE_MARK:  # a free-text self-identification field: leave it empty
         return ("needs_input", None) if f["required"] else ("skipped", None)
     page.fill(sel(f["id"]), str(answer))
@@ -502,6 +514,8 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str):
     log = []
     for f in page.evaluate(EXTRACT_JS):
         question = f.get("label") or f.get("name") or "(unlabelled)"
+        if f["type"] == "file" and bank_mod.fold(question) in ("attach", "upload", "choose file", "browse", "select file"):
+            question = f"{f.get('name') or 'file'} (file upload)"
         entry = {"question": question, "type": f["type"], "required": bool(f.get("required")), "answer": None, "source": None}
         if f["type"] == "password":
             entry.update(outcome="needs_input", source="login wall")

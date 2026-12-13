@@ -84,13 +84,15 @@ def test_classify_english_and_portuguese():
         "Veteran Status": "veteran", "Gênero": "gender", "Você é PcD?": "disability", "Pronouns": "pronouns",
         "How did you hear about us?": "how_did_you_hear", "Como você soube da vaga?": "how_did_you_hear",
         "Were you referred by a current employee?": "referral", "Do you consent to a background check?": "background_check",
-        "LinkedIn Profile": "linkedin", "GitHub URL": "github", "Why do you want to join Fakeco?": "why_us",
+        "LinkedIn Profile": "linkedin", "Current company": "current_company", "GitHub URL": "github", "Why do you want to join Fakeco?": "why_us",
     }
     for q, key in cases.items():
         assert A.classify(q)[0] == key, (q, A.classify(q))
     assert A.classify("How many years of experience do you have with Apache Airflow?") == ("years_tech", "apache airflow")
     assert A.classify("Quantos anos de experiência com dbt?") == ("years_tech", "dbt")
     assert A.classify("What is your favourite colour?") == (None, None)
+    # long questions that merely mention the current employer are not the employer's name
+    assert A.classify("Are you subject to any employment agreements with your current employer?")[0] is None
 
 
 def test_resolve_uses_only_the_bank():
@@ -300,6 +302,8 @@ def browser_tests(settings, base):
     assert f["How many years of experience do you have with Python?"]["answer"] == "6+ years"
     assert f["Are you open to working as an independent contractor?"]["answer"] == "Yes"
     assert f["Cover Letter"]["source"] == "prep:cover_note"
+    assert f["What is your current country of residence?"]["answer"] == "Brazil"  # visible combobox options only
+    assert "(unlabelled)" not in f and "requiredInput" not in str(r["fields"])
     assert f["How did you hear about this job?"]["outcome"] == "skipped"  # optional and not banked: left empty
     assert f["Gender"]["answer"] == "Decline To Self Identify" and f["Veteran Status"]["answer"] == "I don't wish to answer"
     assert f["Disability Status"]["answer"] == "I do not want to answer"
