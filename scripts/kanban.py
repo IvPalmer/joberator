@@ -20,6 +20,7 @@ from urllib.parse import urlparse, parse_qs
 _mcp_dir = os.path.join(os.path.dirname(__file__), "..", "mcp")
 sys.path.insert(0, _mcp_dir)
 from tracking import ELIGIBILITY, ensure_schema, outcome_report  # noqa: E402
+import auto_apply  # noqa: E402
 
 # Auto-relaunch with the MCP venv Python if jobspy isn't available
 _venv_python = os.path.join(_mcp_dir, ".venv", "bin", "python")
@@ -34,7 +35,9 @@ PROFILE_PATH = os.path.expanduser("~/.joberator/profile.json")
 CONFIG_PATH = os.path.expanduser("~/.joberator/config.json")
 PORT = 5151
 
-VALID_STATUSES = ["interested", "applied", "interviewing", "offered", "rejected", "archived"]
+# queued, needs_input, ready_to_submit, submitted: the auto-apply pipeline (scripts/apply.py)
+VALID_STATUSES = ["interested", "queued", "needs_input", "ready_to_submit", "submitted",
+                  "applied", "interviewing", "offered", "rejected", "archived"]
 
 DEFAULT_CONFIG = {
     "search_defaults": {
@@ -118,8 +121,12 @@ def get_jobs():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("SELECT * FROM jobs ORDER BY updated_at DESC").fetchall()
+    last = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'application_attempts'").fetchone():
+        for a in conn.execute("SELECT job_id, action, mode, result, reason, screenshot FROM application_attempts ORDER BY id"):
+            last[a["job_id"]] = {k: a[k] for k in ("action", "mode", "result", "reason")} | {"has_screenshot": bool(a["screenshot"])}
     conn.close()
-    return [dict(r) for r in rows]
+    return [dict(r) | ({"apply": last[r["id"]]} if r["id"] in last else {}) for r in rows]
 
 
 
@@ -501,6 +508,10 @@ HTML = r"""<!DOCTYPE html>
     --offered: #22c55e;
     --rejected: #ef4444;
     --archived: #52525b;
+    --queued: #06b6d4;
+    --needs_input: #f97316;
+    --ready_to_submit: #84cc16;
+    --submitted: #8b5cf6;
     --radius: 10px;
     --radius-sm: 6px;
     --radius-lg: 14px;
@@ -1204,6 +1215,14 @@ HTML = r"""<!DOCTYPE html>
   }
 
   .column[data-status="interested"] .dot { background: var(--interested); }
+  .column[data-status="queued"] .dot { background: var(--queued); }
+  .column[data-status="needs_input"] .dot { background: var(--needs_input); }
+  .column[data-status="ready_to_submit"] .dot { background: var(--ready_to_submit); }
+  .column[data-status="submitted"] .dot { background: var(--submitted); }
+  .card-apply { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+  .card-apply button { font-size: 10px; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--text); cursor: pointer; }
+  .card-apply-reason { font-size: 10px; color: var(--text-dim); margin-top: 4px; overflow-wrap: anywhere; }
   .column[data-status="applied"] .dot { background: var(--applied); }
   .column[data-status="interviewing"] .dot { background: var(--interviewing); }
   .column[data-status="offered"] .dot { background: var(--offered); }
@@ -1753,7 +1772,8 @@ HTML = r"""<!DOCTYPE html>
 
 <script>
 // --- State ---
-const COLUMNS = ['interested', 'applied', 'interviewing', 'offered', 'rejected', 'archived'];
+const COLUMNS = ['interested', 'queued', 'needs_input', 'ready_to_submit', 'submitted',
+                 'applied', 'interviewing', 'offered', 'rejected', 'archived'];
 let boardJobs = [];
 let searchResults = [];
 let config = null;
@@ -2234,8 +2254,40 @@ function boardCardHTML(job) {
         ${source ? `<span>${esc(source)}</span>` : ''}
         ${date ? `<span>${date}</span>` : ''}
       </div>
+      ${applyControls(job)}
     </div>
   `;
+}
+
+// --- Auto-apply (scripts/apply.py): Fill stops before submit; Submit re-fills the reviewed answers ---
+function applyControls(job) {
+  const a = job.apply || {};
+  const canFill = ['queued', 'needs_input', 'ready_to_submit'].includes(job.status);
+  if (!canFill && !a.has_screenshot) return '';
+  return `<div class="card-apply" onclick="event.stopPropagation()">
+      ${canFill ? `<button onclick="applyAction(${job.id}, 'fill')">Fill</button>` : ''}
+      ${a.has_screenshot ? `<button onclick="window.open('/api/apply/${job.id}/screenshot', '_blank')">Review screenshot</button>` : ''}
+      ${job.status === 'ready_to_submit' ? `<button onclick="applyAction(${job.id}, 'submit')">Submit</button>` : ''}
+    </div>
+    ${a.reason && job.status !== 'submitted' ? `<div class="card-apply-reason">${esc(a.reason.slice(0, 220))}</div>` : ''}`;
+}
+
+async function applyAction(id, action) {
+  if (action === 'submit' && !confirm('Submit this application? It re-fills the reviewed answers and clicks submit.')) return;
+  const res = await fetch(`/api/apply/${id}/${action}`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode: 'review'})}).catch(() => ({ok: false}));
+  if (!res.ok) { toast((await res.json().catch(() => ({}))).error || 'Could not start', 'error'); return; }
+  toast(action === 'fill' ? 'Filling the form...' : 'Submitting...', 'success');
+  for (let i = 0; i < 90; i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    const st = await (await fetch(`/api/apply/${id}`)).json();
+    if (st.task && st.task.state === 'running') continue;
+    if (st.task && st.task.error) toast(st.task.error, 'error');
+    else if (st.task && st.task.result) toast(`#${id}: ${st.task.result.status}`, 'success');
+    await loadBoardJobs();
+    renderBoard();
+    return;
+  }
 }
 
 function onDragStart(e, id) {
@@ -2601,6 +2653,25 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return body
 
+    def _screenshot(self, job_id):
+        """The latest auto-apply screenshot of a job; only files under ~/.joberator/applications."""
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute("SELECT screenshot FROM application_attempts WHERE job_id = ? AND screenshot != '' "
+                           "ORDER BY id DESC LIMIT 1", (job_id,)).fetchone()
+        conn.close()
+        apps = os.path.realpath(auto_apply.APPLICATIONS) + os.sep
+        path = os.path.realpath(row[0]) if row and row[0] else ""
+        if not path.startswith(apps) or not path.endswith(".png") or not os.path.exists(path):
+            self._json({"error": "no screenshot"}, 404)
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length)) if length else {}
@@ -2642,6 +2713,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/runs/last":
             self._json(last_run() or {})
 
+        elif path.startswith("/api/apply/"):
+            parts = path.split("/")
+            if len(parts) < 4 or not parts[3].isdigit():
+                self._json({"error": "bad request"}, 400)
+            elif len(parts) == 5 and parts[4] == "screenshot":
+                self._screenshot(int(parts[3]))
+            else:
+                self._json(apply_state(int(parts[3])))
+
         elif path.startswith("/api/search/"):
             search_id = path.split("/")[-1]
             with _search_lock:
@@ -2663,6 +2743,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             search_id = start_search_async(params)
             self._json({"search_id": search_id})
+
+        elif path.startswith("/api/apply/"):
+            parts = path.split("/")
+            body = self._json_body()
+            if body is None:
+                return
+            if len(parts) != 5 or not parts[3].isdigit() or parts[4] not in ("fill", "submit"):
+                self._json({"error": "not found"}, 404)
+                return
+            started, error = start_apply(int(parts[3]), parts[4], "auto" if body.get("mode") == "auto" else "review")
+            self._json({"ok": started, "error": error}, 200 if started else 409)
 
         elif path == "/api/jobs":
             body = self._json_body()
@@ -2843,7 +2934,45 @@ def _ensure_schema():
     conn = sqlite3.connect(DB_PATH)
     for name in ensure_schema(conn):
         print(f"[db] Added '{name}' column")
+    auto_apply.ensure_apply_schema(conn)
     conn.close()
+
+
+# One auto-apply browser at a time: the persistent profile allows a single user.
+_apply_lock = threading.Lock()
+_apply_tasks = {}  # job_id -> {"state": running|done, "result"|"error"}
+
+
+def start_apply(job_id, action, mode="review"):
+    """Fill or submit a job's application form in the background. (started, error)."""
+    if not _apply_lock.acquire(blocking=False):
+        return False, "another form is being filled; wait for it"
+
+    def work():
+        conn = auto_apply.connect(DB_PATH)
+        try:
+            if action == "submit":
+                result = auto_apply.submit_job(conn, job_id)
+            else:
+                result = auto_apply.fill_job(conn, job_id, mode)
+            _apply_tasks[job_id] = {"state": "done", "result": {k: result.get(k) for k in ("status", "reason", "ats", "url")}}
+        except Exception as e:  # noqa: BLE001 - shown on the card (Playwright missing, bad job)
+            _apply_tasks[job_id] = {"state": "done", "error": str(e)[:300]}
+        finally:
+            conn.close()
+            _apply_lock.release()
+
+    _apply_tasks[job_id] = {"state": "running"}
+    threading.Thread(target=work, daemon=True).start()
+    return True, None
+
+
+def apply_state(job_id):
+    conn = auto_apply.connect(DB_PATH)
+    try:
+        return {"task": _apply_tasks.get(job_id), "last": auto_apply.last_attempt(conn, job_id)}
+    finally:
+        conn.close()
 
 
 def get_outcome_report():

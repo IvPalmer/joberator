@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Dynamic options</title></head><body>
+<form id="application_form" onsubmit="window.submitted = true; return false">
+  <fieldset id="languages"><legend>What languages do you speak?</legend>
+    <label id="english"><input type="checkbox" name="languages" value="en"> English</label>
+    <label id="spanish"><input type="checkbox" name="languages" value="es"> Spanish</label>
+  </fieldset>
+  <div class="field"><label for="email">Email *</label><input id="email" required onchange="mutate()"></div>
+  <button type="submit">Submit Application</button>
+</form>
+<script>
+function mutate() {
+  const mode = new URLSearchParams(location.search).get('mode');
+  if (mode === 'relabel') document.querySelector('#english').lastChild.textContent = ' English and Portuguese';
+  else if (mode === 'replace_id') {
+    const old = document.querySelector('#spanish input'); old.replaceWith(old.cloneNode());
+    document.querySelector('#spanish input').removeAttribute('data-jb');
+  } else if (mode === 'selection') document.querySelector('#spanish input').checked = true;
+  else if (mode === 'remove') document.querySelector('#spanish').remove();
+  else document.querySelector('#languages').insertAdjacentHTML('beforeend',
+    '<label><input type="checkbox" name="languages" value="pt" ' +
+    (mode === 'add_checked' ? 'checked' : '') + '> Portuguese</label>');
+}
+</script></body></html>

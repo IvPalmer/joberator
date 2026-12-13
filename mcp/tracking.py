@@ -72,7 +72,7 @@ def ensure_schema(conn):
     return added
 
 
-_APPLIED = {"applied", "interviewing", "offered"}
+_APPLIED = {"submitted", "applied", "interviewing", "offered"}  # submitted: sent by auto-apply
 _INTERVIEW = {"interviewing", "offered"}
 
 
@@ -85,20 +85,26 @@ def score_band(score, version) -> str:
 
 
 def outcome_report(conn) -> dict:
-    """Applications and interviews by source, score band and resume variant.
+    """Applications and interviews by source, score band, resume variant, apply mode and ATS.
 
     A job counts as applied once it reached applied, interviewing or offered (current status, or
     any from or to status in its history, so applied -> archived still counts), and as an
     interview once it reached interviewing or offered. A job rejected at any point that was saved
     before history existed (its history does not start at the save) counts as applied, also after
-    it moves on (rejected -> archived).
+    it moves on (rejected -> archived). A job auto-apply submitted counts as applied; its apply
+    mode is review or full-auto (manual for anything sent by hand) and its ATS is the form it used.
     """
     reached, tracked = {}, set()
     for job_id, before, status in conn.execute("SELECT job_id, from_status, to_status FROM status_history"):
         reached.setdefault(job_id, set()).update({before, status} - {None})
         if before is None:
             tracked.add(job_id)
-    groups = {"source": {}, "score_band": {}, "resume_variant": {}}
+    groups = {"source": {}, "score_band": {}, "resume_variant": {}, "apply_mode": {}, "ats": {}}
+    sent = {}  # job_id -> (apply mode, ats) of the auto-apply submission that was confirmed
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'application_attempts'").fetchone():
+        for job_id, mode, ats in conn.execute(
+                "SELECT job_id, mode, ats FROM application_attempts WHERE result = 'submitted' ORDER BY id"):
+            sent[job_id] = ("full-auto" if mode == "auto" else "review", ats or "unknown")
     totals = {"applied": 0, "interviews": 0}
     rows = conn.execute("SELECT id, status, source, score, score_version, resume_variant FROM jobs")
     for job_id, status, source, score, version, variant in rows:
@@ -110,7 +116,8 @@ def outcome_report(conn) -> dict:
         totals["applied"] += 1
         totals["interviews"] += interview
         keys = {"source": source or "unknown", "score_band": score_band(score, version),
-                "resume_variant": variant or "none"}
+                "resume_variant": variant or "none",
+                "apply_mode": sent.get(job_id, ("manual",))[0], "ats": sent.get(job_id, (None, "none"))[1]}
         for group, key in keys.items():
             row = groups[group].setdefault(key, {"key": key, "applied": 0, "interviews": 0})
             row["applied"] += 1

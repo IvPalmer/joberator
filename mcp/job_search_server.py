@@ -46,7 +46,8 @@ PROFILE_PATH = os.path.join(DB_DIR, "profile.json")
 CONFIG_PATH = os.path.join(DB_DIR, "config.json")  # the dashboard's settings
 
 VALID_STATUSES = [
-    "interested", "applied", "interviewing", "offered", "rejected", "archived"
+    "interested", "queued", "needs_input", "ready_to_submit", "submitted",  # auto-apply pipeline
+    "applied", "interviewing", "offered", "rejected", "archived"
 ]
 
 
@@ -1156,6 +1157,141 @@ def match_jobs(
                                 + "".join(f" (also on {o['source']}: {o['url']})" for o in also_on[id(job)]))
 
     return "\n".join(output_lines)
+
+
+
+# --- Auto-apply (targeted, capped, truthful; see skills/auto-apply/SKILL.md) ---
+
+def _in_thread(fn, *args, **kwargs):
+    """Run fn off the MCP event loop: Playwright's sync API refuses to run inside one."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - reported to the caller
+            box["error"] = e
+    t = threading.Thread(target=work)
+    t.start()
+    t.join()
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _with_db(fn, *args, **kwargs):
+    """fn(conn, *args) on a connection opened in the calling thread (sqlite connections stay in theirs)."""
+    import auto_apply
+    conn = auto_apply.connect(DB_PATH)
+    try:
+        return fn(conn, *args, **kwargs)
+    finally:
+        conn.close()
+
+
+def _apply_report(r: dict) -> str:
+    lines = [f"Job #{r['job_id']}: **{r['status']}** - {r.get('reason', '')}"]
+    if r.get("url"):
+        lines.append(f"Form ({r.get('ats') or '?'}): {r['url']}")
+    pending_number = 0
+    for f in r.get("fields", []):
+        req = " (required)" if f["required"] else ""
+        lines.append(f"- [{f['outcome']}] {f['question']}{req}: {f.get('answer') if f.get('answer') is not None else ''}"
+                     f" ({f.get('source')})")
+        if f["outcome"] == "needs_input":
+            pending_number += 1
+            lines.append(f"  Attempt #{f.get('attempt_id', '?')} Question {pending_number} ref {f.get('ref', '?')} ({f['type']}):")
+            lines += [f"    {n}. {label}" for n, label in enumerate(f.get("options") or [], 1)]
+            lines.append(f"  Resolve with apply_set_answer(job_id={r['job_id']}, question_ref={f.get('ref')!r}, answer=...)")
+            lines.append("  Remember: " + ("eligible (remember=true)" if f.get("rememberable") else "not eligible; application only"))
+    if r.get("screenshot"):
+        lines.append(f"Screenshot: {r['screenshot']}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def apply_queue() -> str:
+    """Queue saved jobs for auto-apply: eligibility eligible, score >= the configured minimum
+    (config.json auto_apply.min_score, default 60) and a prep-application folder whose check passes."""
+    import auto_apply
+    conn = auto_apply.connect(DB_PATH)
+    try:
+        out = auto_apply.queue(conn)
+    finally:
+        conn.close()
+    lines = [f"# Auto-apply queue: {len(out['queued'])} queued, {len(out['skipped'])} not ready"]
+    lines += [f"- queued #{j['id']} {j['title']} at {j['company']} ({j['score']}%)" for j in out["queued"]]
+    lines += [f"- not ready #{j['id']} {j['title']} at {j['company']}: {j['reason']}" for j in out["skipped"]]
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def apply_fill(job_id: int, mode: str = "review") -> str:
+    """Fill a queued job's application form (Greenhouse, Lever, Ashby) from the verified answer bank.
+
+    Args:
+        job_id: A job in queued, needs_input or ready_to_submit
+        mode: review (default) stops before submit and marks ready_to_submit; auto submits only
+              when every answer came from the bank or a checked prep, under the daily cap, and
+              only counts it once the ATS's success state shows; never with the cover note
+    Unknown required questions, captchas, login walls and email codes give needs_input: ask the
+    user, store the answer with apply_set_answer, then fill again. LinkedIn is never submitted to.
+    """
+    import auto_apply
+    try:
+        return _apply_report(_in_thread(_with_db, auto_apply.fill_job, job_id, "auto" if mode == "auto" else "review"))
+    except auto_apply.PlaywrightMissing as e:
+        return str(e)
+
+
+@mcp.tool()
+def apply_submit(job_id: int) -> str:
+    """Submit a ready_to_submit job after the user reviewed its screenshot: re-opens the reviewed
+    URL, re-fills, refuses on any change, and marks it submitted only on the ATS's success state."""
+    import auto_apply
+    try:
+        return _apply_report(_in_thread(_with_db, auto_apply.submit_job, job_id))
+    except auto_apply.PlaywrightMissing as e:
+        return str(e)
+
+
+@mcp.tool()
+def apply_set_answer(answer: str, key: str = "", question: str = "", options: str = "",
+                     job_id: int = 0, question_ref: str = "", remember: bool = False) -> str:
+    """Store the user's own answer in the answer bank (~/.joberator/answers.json).
+
+    Args:
+        answer: The user's answer, as they gave it. Never invent one.
+        key: A canonical key (e.g. notice_period, how_did_you_hear, privacy_consent)
+        question: Or the exact form question it answers
+        options: The question's offered options separated by | (keys the answer to that option set)
+        job_id: Or resolve this job's recorded pending question, with question_ref
+        question_ref: The attempt-qualified reference from apply_fill or answers pending; stale references are rejected
+        remember: Explicitly reuse an eligible employer-independent answer globally; defaults to this application only
+    """
+    import answers
+    if job_id or question_ref:
+        if job_id <= 0 or not question_ref or key or question or options:
+            return "Pass a positive job_id and question_ref without a key, question or options."
+        import auto_apply
+        try:
+            result = _with_db(auto_apply.resolve_pending_answer, job_id, question_ref, answer, remember=remember)
+        except ValueError as error:
+            return f"Cannot save answer: {error}"
+        return f"Saved {question_ref} for #{job_id}: {result['answer']}; refill to verify."
+    if not (key or question):
+        return "Pass a key or the exact question."
+    if remember:
+        return "Use job_id and question_ref to remember a verified pending answer."
+    bank = answers.load_bank()
+    try:
+        answers.set_answer(bank, answer, key=key or None, question=question or None,
+                           options=options.split("|") if options else None)
+    except ValueError as error:
+        return f"Cannot save answer: {error}"
+    answers.save_bank(bank)
+    return f"Saved under {'answers.' + key if key else 'questions'}."
 
 
 if __name__ == "__main__":

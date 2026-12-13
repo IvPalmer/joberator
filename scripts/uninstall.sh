@@ -34,8 +34,8 @@ for link in "$HOME/.claude/skills"/joberator-*; do
     fi
 done
 
-# Remove auto-apply
-echo "[3/3] Removing auto-apply bot..."
+# Remove local data (profile, jobs database, config)
+echo "[3/3] Removing local data..."
 if [ -d "$HOME/.joberator" ]; then
     read -p "Remove ~/.joberator directory? (y/N) " -n 1 -r
     echo ""

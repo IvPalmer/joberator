@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Fakeco - Analytics Engineer</title></head>
+<body>
+<div class="content-wrapper application-page">
+  <div class="posting-headline"><h2>Analytics Engineer</h2></div>
+  <form id="application-form" action="lever/thanks/" method="get" enctype="multipart/form-data">
+    <div class="section application-form">
+      <h4>Submit your application</h4>
+      <ul>
+        <li class="application-question resume"><label><div class="application-label">Resume/CV<span class="required">✱</span></div>
+          <div class="application-field"><input type="file" name="resume" id="resume-upload-input" style="opacity:0;position:absolute"></div></label></li>
+        <li class="application-question"><label><div class="application-label">Full name<span class="required">✱</span></div>
+          <div class="application-field"><input type="text" name="name" required></div></label></li>
+        <li class="application-question"><label><div class="application-label">Email<span class="required">✱</span></div>
+          <div class="application-field"><input type="email" name="email" required></div></label></li>
+        <li class="application-question"><label><div class="application-label">Phone</div>
+          <div class="application-field"><input type="text" name="phone"></div></label></li>
+        <li class="application-question"><label><div class="application-label">Current company</div>
+          <div class="application-field"><input type="text" name="org"></div></label></li>
+      </ul>
+    </div>
+    <div class="section application-form">
+      <h4>Links</h4>
+      <ul>
+        <li class="application-question"><label><div class="application-label">LinkedIn URL</div>
+          <div class="application-field"><input type="text" name="urls[LinkedIn]"></div></label></li>
+        <li class="application-question"><label><div class="application-label">GitHub URL</div>
+          <div class="application-field"><input type="text" name="urls[GitHub]"></div></label></li>
+      </ul>
+    </div>
+    <div class="section application-form">
+      <ul>
+        <li class="application-question custom-question">
+          <div class="application-label">Quantos anos de experiência com dbt?<span class="required">✱</span></div>
+          <div class="application-field"><ul>
+            <li><label><input type="radio" name="cards[abc][field0]" value="Menos de 2 anos" required> Menos de 2 anos</label></li>
+            <li><label><input type="radio" name="cards[abc][field0]" value="2 a 4 anos"> 2 a 4 anos</label></li>
+            <li><label><input type="radio" name="cards[abc][field0]" value="5 ou mais"> 5 ou mais</label></li>
+          </ul></div></li>
+        <li class="application-question custom-question">
+          <div class="application-label">Can you overlap at least 4 hours with US Eastern business hours?<span class="required">✱</span></div>
+          <div class="application-field"><ul>
+            <li><label><input type="radio" name="cards[abc][field1]" value="Yes" required> Yes</label></li>
+            <li><label><input type="radio" name="cards[abc][field1]" value="No"> No</label></li>
+          </ul></div></li>
+        <li class="application-question custom-question">
+          <div class="application-label">Why do you want to join Fakeco?</div>
+          <div class="application-field"><textarea name="cards[abc][field2]"></textarea></div></li>
+        <li class="application-question custom-question">
+          <div class="application-label">What is your favourite internal tool at your current job?<span class="required">✱</span></div>
+          <div class="application-field"><input type="text" name="cards[abc][field3]" required></div></li>
+      </ul>
+    </div>
+    <div class="section application-form eeo-section">
+      <h4>U.S. Equal Employment Opportunity information</h4>
+      <ul>
+        <li class="application-question"><label><div class="application-label">Gender</div>
+          <div class="application-field"><select name="eeo[gender]"><option value="">Select ...</option>
+            <option>Male</option><option>Female</option><option>Decline to self-identify</option></select></div></label></li>
+        <li class="application-question"><label><div class="application-label">Veteran status</div>
+          <div class="application-field"><select name="eeo[veteran]"><option value="">Select ...</option>
+            <option>I am a veteran</option><option>I am not a veteran</option><option>Decline to self-identify</option></select></div></label></li>
+      </ul>
+    </div>
+    <button type="submit" class="postings-btn template-btn-submit" id="btn-submit">Submit application</button>
+  </form>
+</div>
+</body></html>
