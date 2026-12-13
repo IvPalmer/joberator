@@ -281,7 +281,7 @@ def resolve(question: str, bank: dict, field_type: str = "text", cover_note: str
         remembered = bank.get("remembered", {}).get(question_key(question, options))
         if remembered not in (None, ""):
             return remembered, "bank:question"
-    if needs_question_context(question) or ambiguous:
+    if needs_question_context(question):
         return None, "ask the human for this form and field (ambiguous question)"
     key, detail = classify(question)
     answers = bank.get("answers", {})

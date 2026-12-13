@@ -649,6 +649,50 @@ class ContextAnswerPage:
         pass
 
 
+def test_two_attach_uploads_keep_resume_and_cover_letter_separate():
+    class UploadPage(ContextAnswerPage):
+        def __init__(self):
+            super().__init__()
+            self.fields = [{"type": "file", "id": "f1", "input_id": "resume", "name": "job_application[resume]",
+                            "field_id": "id:resume", "label": "Attach", "section": "Resume/CV", "required": True},
+                           {"type": "file", "id": "f2", "input_id": "cover_letter", "name": "job_application[cover_letter]",
+                            "field_id": "id:cover_letter", "label": "Attach", "section": "Cover Letter", "required": False}]
+            self.uploads = {"f1": "", "f2": ""}
+
+        def set_input_files(self, selector, value):
+            self.uploads[selector.split('"')[1]] = os.path.basename(value) if value else ""
+
+        def query_selector(self, selector):
+            return selector.startswith('[data-jb="')
+
+        def eval_on_selector(self, selector, script):
+            return self.uploads[selector.split('"')[1]]
+
+    page = UploadPage()
+    fields = AA.fill_page(page, bank(), "", RESUME)
+    assert fields[0]["outcome"] == "filled" and fields[0]["source"] == "config:resume_path", fields
+    assert fields[0]["answer"] == f"resume.pdf sha256:{AA._sha256(RESUME)}", fields
+    assert fields[1]["outcome"] == "skipped" and fields[1]["answer"] == "", fields
+    assert page.uploads == {"f1": "resume.pdf", "f2": ""}, page.uploads
+    # The visible text cannot turn a cover-letter input into a resume upload.
+    page.fields[1]["label"] = "Resume/CV"
+    assert AA.fill_page(page, bank(), "", RESUME)[1]["outcome"] == "skipped"
+
+
+def test_duplicate_questions_do_not_block_canonical_bank_answers():
+    page = ContextAnswerPage("Email")
+    fields = AA.fill_page(page, bank(), "", "")
+    assert all(f["outcome"] == "filled" and f["source"] == "bank:email" for f in fields), fields
+
+
+def test_file_kind_requires_input_or_section_identity():
+    assert AA._file_kind({"name": "attachment", "section": "Resume/CV", "label": "Attach"}) == "resume"
+    assert AA._file_kind({"name": "attachment", "section": "Cover Letter", "label": "Resume/CV"}) == "cover_letter"
+    assert AA._file_kind({"name": "cover_letter", "section": "Resume/CV", "label": "Resume/CV"}) == "cover_letter"
+    assert AA._file_kind({"name": "attachment", "label": "Resume/CV"}) is None
+    assert AA._file_kind({"name": "attachment", "section": "Resume and Cover Letter"}) is None
+
+
 def test_application_scope_keeps_employer_and_job_identity():
     pairs = [
         ("https://boards.greenhouse.io/embed/job_app?for=EmployerA&token=111", "https://boards.greenhouse.io/embed/job_app?for=EmployerB&token=222"),
@@ -1049,6 +1093,15 @@ def browser_tests(settings, base):
 
     def status(conn, j):
         return conn.execute("SELECT status FROM jobs WHERE id = ?", (j,)).fetchone()[0]
+
+    conn = new_db()
+    j = job(conn, "gh-two-attach")
+    r = AA.fill_job(conn, j, "review", settings, bank())
+    assert r["status"] == "ready_to_submit", r
+    uploads = [f for f in r["fields"] if f["type"] == "file"]
+    assert len(uploads) == 2 and uploads[0]["outcome"] == "filled" and uploads[0]["source"] == "config:resume_path", uploads
+    assert uploads[0]["answer"] == f"resume.pdf sha256:{AA._sha256(RESUME)}", uploads
+    assert uploads[1]["outcome"] == "skipped" and uploads[1]["answer"] == "", uploads
 
     conn = new_db()
     j = job(conn, "gh-context-answers")

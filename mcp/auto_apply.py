@@ -415,6 +415,11 @@ EXTRACT_JS = r"""
     const f = {type: role === 'combobox' ? 'combobox' : (el.tagName === 'SELECT' ? 'select' : type),
                label: labelOf(el), id: id(el), name: el.name || el.id || '', field_id: identity(el), required: false};
     f.required = req(el, f.label);
+    if (type === 'file') {
+      f.input_id = el.id;
+      const section = box(el);
+      f.section = section ? [section.id, ...[...section.querySelectorAll('legend, h1, h2, h3, h4, .application-label, .question-label, .label')].map(text)].join(' ') : '';
+    }
     const phoneBlock = el.closest('.phone-input');
     const countryControls = phoneBlock ? [...phoneBlock.querySelectorAll('.phone-input__country input[role="combobox"]')].filter(shown) : [];
     if (countryControls.includes(el) && phoneBlock.querySelector('input[type="tel"]')) {
@@ -858,6 +863,8 @@ def _prepare_questions(page, fields, company=""):
         except Exception as error:  # noqa: BLE001
             f["_options_error"] = str(error).splitlines()[0][:80]
             continue
+        if f["type"] == "file":  # upload identity comes from the input/section, never "Attach"
+            continue
         question = f.get("label") or f.get("name") or "(unlabelled)"
         groups.setdefault(bank_mod.question_key(question, f["_question_options"]), []).append(f)
     for group in groups.values():
@@ -905,7 +912,7 @@ def fill_page(page, bank: dict, cover_note: str, resume_path: str, company: str 
         fresh = current.get(_fid(f), f if f["type"] == "file" else None)
         changed = fresh is None or any(f.get(k) != fresh.get(k) for k in
                                       ("type", "label", "required", "options", "option_items"))
-        if fresh and fresh.get("_ambiguous_question") and not f.get("_resolved_scoped"):
+        if fresh and fresh.get("_ambiguous_question") and not f.get("_resolved_scoped") and e["source"].split(";", 1)[0] == "bank:question":
             e["context"] = _field_context(page, fresh)
             e["outcome"] = "needs_input"
             e["source"] += "; repeated global question is ambiguous; resolve each field separately"
@@ -958,6 +965,17 @@ def _same(value: str, expected: str, field_type: str) -> bool:
     return value.strip() == str(expected).strip()
 
 
+def _file_kind(f: dict):
+    for descriptors in ((f.get("input_id", ""), f.get("name", ""), f.get("field_id", "")),
+                        (f.get("section", ""),)):
+        text = bank_mod.fold(" ".join(descriptors))
+        resume = bool(re.search(r"\b(resume|cv|curriculum|curriculo)\b", text))
+        cover = bool(re.search(r"\bcover\s*letter\b", text))
+        if resume or cover:
+            return ("resume" if resume else "cover_letter") if resume != cover else None
+    return None
+
+
 def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str) -> dict:
     question = f.get("label") or f.get("name") or "(unlabelled)"
     if f["type"] == "file" and bank_mod.fold(question) in ("attach", "upload", "choose file", "browse", "select file"):
@@ -996,8 +1014,7 @@ def _process_field(page, f: dict, bank: dict, cover_note: str, resume_path: str)
         answer = national if f["type"] == "iti_phone" else country_label
         source = "bank:phone+phone_country" if f["type"] == "iti_phone" else "bank:phone_country"
     elif f["type"] == "file":
-        key, _ = bank_mod.classify(question)
-        if key == "resume" or re.search(r"resume|\bcv\b|curr", (f.get("name") or "") + " " + question, re.I):
+        if _file_kind(f) == "resume":
             answer, source = (resume_path, "config:resume_path") if resume_path and os.path.exists(resume_path) \
                 else (None, "no resume_path configured")
         else:
