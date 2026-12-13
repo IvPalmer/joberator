@@ -297,7 +297,7 @@ def test_scheduler_records_a_failed_run_as_failed():
         {"id": "f", "name": "f", "enabled": True, "schedule": "daily", "last_run": None, "search_params": {}}]})
     runs = []
 
-    def dead(params):
+    def dead(params, kind=""):
         runs.append(1)
         return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 0, "error": "429"},
                                                     {"query": "x (gupy)", "count": 0, "error": "503"}]}
@@ -316,7 +316,7 @@ def test_scheduler_records_a_failed_run_as_failed():
     stored["cron_jobs"][0]["last_attempt"] = "2000-01-01T00:00:00"
     kanban.save_config(stored)
 
-    def partial(params):
+    def partial(params, kind=""):
         return {"jobs": [], "total": 0, "queries": [{"query": "x (linkedin)", "count": 3},
                                                     {"query": "x (gupy)", "count": 0, "error": "503"}]}
     run_scheduler_once(partial)
