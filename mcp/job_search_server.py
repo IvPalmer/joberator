@@ -79,8 +79,17 @@ JOBSPY_SITES = ("linkedin", "indeed")
 def _split_sites(sites):
     """The jobspy boards asked for, whether Gupy is, and the names this server skips."""
     names = [s.strip().lower() for s in sites.split(",") if s.strip()]
+    from employer_sources import SITES as EMPLOYER_SITES
     return ([s for s in names if s in JOBSPY_SITES], "gupy" in names,
-            [s for s in names if s not in JOBSPY_SITES and s != "gupy"])
+            [s for s in names if s not in JOBSPY_SITES + EMPLOYER_SITES and s != "gupy"])
+
+
+def _employer_frames(sites, queries, is_remote, hours_old, job_type, notes):
+    """Greenhouse, Lever, Ashby, We Work Remotely and Remotive results; notes get one line per board."""
+    from employer_sources import collect
+    jobs, boards = collect(sites.split(","), queries, is_remote, hours_old, job_type)
+    notes += [f"{b['query']} failed: {b['error']}" if b.get("error") else f"{b['query']} {b['count']}" for b in boards]
+    return [pd.DataFrame(jobs)] if jobs else []
 
 
 def _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, notes):
@@ -125,7 +134,8 @@ def search_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil). Glassdoor,
+        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil), greenhouse, lever,
+            ashby (companies in ~/.joberator/employers.json), weworkremotely, remotive. Glassdoor,
             ZipRecruiter and Google block this search, so they are skipped
         country: Country for Indeed search (default USA)
         linkedin_fetch_description: Fetch full job descriptions from LinkedIn (slower but more detail)
@@ -177,6 +187,7 @@ def search_jobs(
     notes = [f"{s} skipped: it blocks this search" for s in skipped]
     if use_gupy:
         all_frames += _gupy_frames([search_term], results_wanted, is_remote, location, hours_old, job_type, notes)
+    all_frames += _employer_frames(sites, [search_term], is_remote, hours_old, job_type, notes)
 
     if not all_frames:
         return "No jobs found matching your criteria." + (f" ({'; '.join(notes)})" if notes else "")
@@ -922,7 +933,8 @@ def match_jobs(
         is_remote: Filter for remote jobs only
         job_type: Filter by type: fulltime, parttime, internship, contract
         min_salary: Minimum annual salary filter (USD)
-        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil). Glassdoor,
+        sites: Comma-separated job boards: linkedin, indeed, gupy (Brazil), greenhouse, lever,
+            ashby (companies in ~/.joberator/employers.json), weworkremotely, remotive. Glassdoor,
             ZipRecruiter and Google block this search, so they are skipped
         country: Country for Indeed search (default USA)
         distance: Distance in miles from location (default 50)
@@ -993,6 +1005,7 @@ def match_jobs(
 
     if use_gupy:
         all_jobs += _gupy_frames(queries, results_wanted, is_remote, location, hours_old, job_type, queries_used)
+    all_jobs += _employer_frames(sites, queries, is_remote, hours_old, job_type, queries_used)
 
     if not all_jobs:
         return f"No jobs found. Tried: {' | '.join(queries_used) or ', '.join(queries)}"

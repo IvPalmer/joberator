@@ -64,7 +64,10 @@ Opens at `http://localhost:5151`.
 - **Gupy** — Brazilian tech job platform (the search its public portal uses); also in the MCP tools
 - **Vagas.com.br** — Brazilian job board (web scraping). Off by default: it rarely lists remote tech roles
 - Google Jobs, Glassdoor and ZipRecruiter block the scraper (checked 2026-12-11), so they are no longer searched
+- **Greenhouse, Lever, Ashby** — the public job boards of the companies you list in `~/.joberator/employers.json` (copy `mcp/employers.example.json`; without it the example list is used). Off by default
+- **We Work Remotely** (category RSS feeds) and **Remotive** (public API, refreshed at most every 6 hours as Remotive asks; jobs link back to Remotive). Off by default
 - The same posting on two boards shows once, with a link to the other board
+- Every run remembers the jobs it saw: results not seen in an earlier run get a **new** badge and a "New only" filter, and the last run (scheduled ones included) shows which boards failed
 
 ### Smart Matching
 - Auto-generates search queries from your LinkedIn profile
@@ -112,6 +115,8 @@ joberator/
     linkedin_auth.py        # Chrome cookie extraction + decryption
     matching.py             # Profile fingerprinting + job scoring
     brazil_scrapers.py      # Gupy + Vagas.com.br scrapers
+    employer_sources.py     # Greenhouse, Lever, Ashby, We Work Remotely, Remotive
+    employers.example.json  # Example company list (copy to ~/.joberator/employers.json)
     requirements.txt
   scripts/
     kanban.py               # Dashboard (search + board + settings)
@@ -124,6 +129,8 @@ All data is stored locally in `~/.joberator/`:
 - `jobs.db` — SQLite database with saved jobs and statuses
 - `profile.json` — Your synced LinkedIn profile
 - `config.json` — Search defaults and scheduled search configs
+- `employers.json` — Companies and feeds for the Greenhouse, Lever, Ashby, We Work Remotely and Remotive sources
+- `cache/` — Feed responses reused for a few hours (Remotive, We Work Remotely)
 
 ## Troubleshooting
 
